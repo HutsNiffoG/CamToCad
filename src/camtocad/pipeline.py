@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 from . import (__version__, blindhole, cadmodel, calib, counterbore, countersink, debug, edgefit, freeform, holes, hull,
-               initial, masks, placement, preflight, primitives, prismcheck, profile, report, silhouette, tone,
+               initial, masks, placement, preflight, primitives, prismcheck, profile, report, silhouette, tone, turning,
                uncertainty)
 from .cadhelpers import afgeronde_hoeken
 from .imgio import IMAGE_EXT, PhotoInfo, heif_supported, imwrite, read_color, read_gray, read_info, split_chroma
@@ -34,17 +34,9 @@ FREE_MAX_POINTS = 25e6  # vrije vorm: hooguit zoveel roosterpunten (anders een g
 FREE_STEREO_WARN = 0.5  # vrije vorm: waarschuwen als minder van het oppervlak met stereo gemeten is
 FREE_IOU = 0.98  # auto: is het onderdeel niet plat en past het platte model minder goed dan dit (de grens voor
 # 'goed' in de kwaliteitstoets), dan de vrije vorm
-
-
-def shape_u95(name: str, value: float, h: float) -> float:
-    """Indicatieve U95 (mm) van een maat uit een vlak, cilinder of bol van de vrije vorm (v0.18), naar de
-    roosterafstand `h` (mm) van de mesh. Getoetst op gerenderde scans met textuur (rooster 0,5 mm): afstanden tussen
-    vlakken tot 0,1 mm fout, diameters tot 0,25 mm, de straal van een afronding over een kwart cirkel tot 0,4 mm."""
-    if name.endswith(" R"):
-        return 0.4 + 0.4 * h + 0.05 * value
-    if name.endswith(" Ø"):
-        return 0.2 + 0.4 * h + 0.005 * value
-    return 0.1 + 0.4 * h + 0.003 * value
+FREE_FALLBACK_IOU = 0.93  # auto (v0.19): past het platte model niet, dan de vrije vorm als die minstens zo goed past
+TURN_IOU = 0.97  # draaideel (v0.19): het rondgedraaide model moet minstens zo goed op de silhouetten passen,
+TURN_IOU_SLACK = 0.01  # en hooguit zoveel minder goed dan de mesh zelf
 
 
 class ScanError(ValueError):
@@ -1035,8 +1027,12 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         imwrite(dbg / "lokalisatie.png",
                     debug.hull_image(coarse, board_bounds, (lo[0] - 6, hi[0] + 6, lo[1] - 6, hi[1] + 6)))
 
-    def free_form(reason: str) -> dict:
-        """Uitvoerniveau 0 (v0.17, freeform.py): de vorm van het onderdeel als mesh, met de buitenmaten."""
+    h_mesh = [0.5]  # de roosterafstand van de vrije vorm (voor turned_output)
+
+    def free_form(reason: str, min_iou: float = 0.0, fail_message: str = "") -> dict:
+        """Uitvoerniveau 0 (v0.17, freeform.py): de vorm van het onderdeel als mesh, met de buitenmaten; een
+        draaideel (v0.19) als parametrisch model. `min_iou`: als terugval (v0.19) moet de mesh minstens zo goed op de
+        silhouetten passen, anders `fail_message` als fout."""
         t_ff = time.time()
         log(f"vrije vorm ({reason}): de vorm uit de silhouetten en stereo")
         mid = np.array([target[0], target[1], z_top / 2])
@@ -1053,12 +1049,17 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             return cache[name]
 
         info: dict = {"reden": reason, "rooster_mm": round(h, 3)}
+        h_mesh[0] = h
         mesh = freeform.reconstruct(views, cam.K, box_lo, box_hi, h, images=image, info=info, workers=WORKERS)
         if len(mesh.F) < 4:
             raise ScanError("Geen vorm gevonden: de silhouetten van het onderdeel komen in de foto's niet overeen. "
                             + NO_CONTOUR_HELP.format(debug=dbg) + small_mat)
         stereo = info.pop("stereo_per_vertex", None)
         frac = float(np.mean(stereo)) if stereo is not None and len(stereo) == len(mesh.V) else 0.0
+        ious = [v for v in freeform.view_iou(mesh, views, cam.K) if np.isfinite(v)] or [float("nan")]
+        if not float(np.median(ious)) >= min_iou:
+            raise ScanError(fail_message + f" Ook als vrije vorm verklaart de vorm de foto's niet (silhouet-IoU "
+                                           f"mediaan {np.median(ious):.2f}).")
         R, t_pf = freeform.part_frame(mesh)
         part_mesh = mesh.transformed(R, t_pf)
         name = scan_name or "camtocad"
@@ -1087,7 +1088,24 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         shape_text = ", ".join(f"{v} x {k}" for k, v in counts.items()) or "geen"
         log(f"vormen: {shape_text}" + (f" ({n_unsure} onzeker)" if n_unsure else "")
             + f" ({time.time() - t_pr:.0f} s)")
-        ious = [v for v in freeform.view_iou(mesh, views, cam.K) if np.isfinite(v)] or [float("nan")]
+        # draaideel (v0.19, turning.py): liggen de cilinders op één as en verklaren ze met de vlakken loodrecht erop het
+        # gemeten oppervlak, en past het rondgedraaide profiel even goed op de foto's als de mesh, dan een parametrisch
+        # model (uitvoerniveau 3)
+        turned, turned_why = turning.detect(part_mesh, shapes, stereo=measured)
+        turned_iou = float("nan")
+        if turned is not None:
+            tm = turning.surface_mesh(turned)
+            t_ious = [v for v in freeform.view_iou(freeform.Mesh((tm.V - t_pf) @ R, tm.F), views, cam.K)
+                      if np.isfinite(v)]
+            turned_iou = float(np.median(t_ious)) if t_ious else float("nan")
+            if not turned_iou >= max(TURN_IOU, float(np.median(ious)) - TURN_IOU_SLACK):
+                turned_why = (f"het rondgedraaide model past minder goed op de foto's (silhouet-IoU {turned_iou:.3f}, "
+                              f"de mesh {np.median(ious):.3f})")
+                turned = None
+        if turned is None:
+            log(f"geen draaideel: {turned_why}")
+        else:  # de diameters op de silhouetten: daar ziet elke foto de buitenkant van een rond onderdeel als rand
+            turned = turning.refine_on_silhouettes(turned, views, cam.K, R, t_pf, log=log)
         lo_r, hi_r = freeform.robust_extent(part_mesh)  # zonder losse uitschieters
         ext = hi_r - np.array([lo_r[0], lo_r[1], 0.0])
         info.update({"stereo_deel_oppervlak": round(frac, 3), "iou_mediaan": round(float(np.median(ious)), 4),
@@ -1125,9 +1143,15 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         for m in shape_meas:  # de maten uit de vormen; die uit een onzekere vorm alleen in report.json
             if not m["reliable"]:
                 continue
-            u = shape_u95(m["name"], m["value"], h)
+            u = primitives.u95(m["name"], m["value"], h)
             dims.append({"name": m["name"], "measured": m["value"], "u95": round(u, 2), "sigma": round(u / 2, 3),
                          "value": round(m["value"], 2), "snapped": False, "reason": m["text"]})
+        turned_data = None
+        if turned is not None:
+            turned_data, dims, files = turned_output(turned, turned_iou, files)
+            warnings[:] = [w for w in warnings if not w.startswith("vrije vorm (uitvoerniveau 0)")]
+            previews_model = {k: freeform.render_preview(turning.surface_mesh(turned_data["model"]), freeform.VIEWS[k])
+                              for k in ("schuin", "voor")}
         elapsed = time.time() - t_start
         summary = {
             "objectklasse": "vrije vorm (uitvoerniveau 0): een mesh, geen parametrisch model",
@@ -1146,17 +1170,26 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             "betrouwbaarheid": "indicatief (vrije vorm)",
             "rekentijd": f"{elapsed:.0f} s",
         }
+        if turned_data is not None:
+            summary.update({
+                "objectklasse": "draaideel (uitvoerniveau 3): een parametrisch model, het profiel rondgedraaid om de as",
+                "draaideel": turned_data["text"],
+                "silhouet-IoU": f"model mediaan {turned_iou:.4f}; mesh mediaan {np.median(ious):.4f}",
+                "betrouwbaarheid": "indicatief (draaideel)",
+            })
         data = {
             "title": f"Scan '{scan_name}' — camtocad {__version__}",
             "camtocad": __version__,
-            "niveau": 0,
+            "niveau": 0 if turned_data is None else 3,
             "summary": summary,
             "dimensions": dims,
             "uncertainty_model": {"methode": "indicatief (vrije vorm): buitenmaten 0,5 mm + 0,5%, maten uit vlakken "
                                              "en cilinders naar de roosterafstand", "scale_rel": 0.0},
             "warnings": warnings,
-            "files": {"stl": "model.stl", "3mf": "model.3mf", "json": "report.json",
-                      **({"step": "referentie.step"} if "referentie.step" in files else {})},
+            "files": ({"stl": "model.stl", "3mf": "model.3mf", "json": "report.json"} if turned_data is None else
+                      {"step": "model.step", "stl": "model.stl", "py": "model.py", "scan_stl": "scan.stl",
+                       "scan_3mf": "scan.3mf", "json": "report.json"})
+            | ({"referentie": "referentie.step"} if "referentie.step" in files else {}),
             "vormen": [primitives.to_dict(sh) for sh in shapes],
             "maten_vormen": shape_meas,
             "frame": {"R": R.tolist(), "t_mm": t_pf.tolist(),
@@ -1167,10 +1200,45 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             "poses": {n: p.to_dict() for n, p in cal.poses.items()},
             "vrije_vorm": info,
         }
-        report.write_freeform(out, data, previews, shape_previews)
-        log(f"klaar in {elapsed:.0f} s: {out / 'model.stl'}")
-        return {"summary": summary, "dimensions": dims, "warnings": warnings, "out_dir": str(out), "niveau": 0,
-                "files": files}
+        if turned_data is not None:
+            data["draaideel"] = {k: v for k, v in turned_data.items() if k != "model"}
+        report.write_freeform(out, data, previews, shape_previews,
+                              previews_model if turned_data is not None else None)
+        log(f"klaar in {elapsed:.0f} s: {out / ('model.step' if turned_data is not None else 'model.stl')}")
+        return {"summary": summary, "dimensions": dims, "warnings": warnings, "out_dir": str(out),
+                "niveau": 0 if turned_data is None else 3, "files": files}
+
+    def turned_output(turned: turning.Turned, iou: float, files: list[str]) -> tuple[dict, list[dict], list[str]]:
+        """Draaideel (v0.19): snappen, het solid en het script; de mesh heet dan scan.stl en scan.3mf."""
+        model, snaps = turning.measure(turned, h_mesh[0], threshold=opts.snap_threshold, imperial=opts.imperial)
+        tdims = turning.dimensions(model, snaps)
+        os.replace(out / "model.stl", out / "scan.stl")
+        os.replace(out / "model.3mf", out / "scan.3mf")
+        cadmodel.export(turning.build(model), out / "model")
+        (out / "model.py").write_text(turning.script(model, snaps, {"scan": scan_name}), encoding="utf-8")
+        steps = "; ".join(f"Ø {model.diameters[k]:g} x {model.stations[k + 1] - model.stations[k]:g}"
+                          for k in range(len(model.diameters)))
+        text = (f"{len(model.diameters)} trap{'pen' if len(model.diameters) > 1 else ''}: {steps} mm "
+                f"(totale lengte {model.length:g} mm), {model.orientation()}"
+                + (f", {len(model.chamfers)} fa{'zen' if len(model.chamfers) > 1 else 'as'}" if model.chamfers else "")
+                + (f", boring Ø {model.bore:g}" if model.bore else ""))
+        log(f"draaideel: {text}; {100 * turned.explained:.0f}% van het gemeten oppervlak verklaard, "
+            f"silhouet-IoU {iou:.4f}")
+        warnings.append("draaideel: het model is het profiel, rondgedraaid om de as. Wat niet rond is (een afgevlakte "
+                        "kant, een dwarsgat, een spie-baan), zit er niet in; de mesh van de scan staat in scan.stl")
+        if turned.unexplained:
+            warnings.append("niet in het draaideel: " + ", ".join(turned.unexplained) + " (zie de tabel met vormen)")
+        warnings.extend(f"draaideel: {n}" for n in turned.notes)
+        new_files = ["report.html", "model.step", "model.stl", "model.py", "scan.stl", "scan.3mf"]
+        new_files += [f for f in files if f == "referentie.step"] + ["report.json"]
+        data = {"text": text, "model": model, "orientatie": model.orientation(),
+                "as_punt_mm": [round(float(v), 4) for v in model.p], "as_richting": [round(float(v), 6) for v in model.a],
+                "grenzen_mm": [round(v, 4) for v in model.stations], "diameters_mm": [round(v, 4) for v in model.diameters],
+                "fazen": {str(i): [round(v, 4) for v in c] for i, c in model.chamfers.items()},
+                "boring_mm": round(model.bore, 4), "verklaard": round(turned.explained, 4), "silhouet_iou": round(iou, 4),
+                "vormen": turned.used, "niet_verklaard": turned.unexplained,
+                "profiel": [[round(t, 4), round(r, 4)] for t, r in model.profile()]}
+        return data, tdims, new_files
 
     if opts.shape == "vrij":
         return free_form("gekozen bij het starten van de scan")
@@ -1464,9 +1532,19 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
     if stats_fit["iou_median"] < 0.9:
         write_debug({"kwaliteit": issues})
         if not_flat:
-            raise ScanError(not_flat_message(shape, stats_fit["iou_median"], diag.get("vormmodel"), dbg) + small_mat)
-        raise ScanError("Het gevonden model past niet bij de foto's (silhouet-IoU mediaan "
-                        f"{stats_fit['iou_median']:.2f}). " + NO_CONTOUR_HELP.format(debug=dbg) + small_mat)
+            message = not_flat_message(shape, stats_fit["iou_median"], diag.get("vormmodel"), dbg) + small_mat
+        else:
+            message = ("Het gevonden model past niet bij de foto's (silhouet-IoU mediaan "
+                       f"{stats_fit['iou_median']:.2f}). " + NO_CONTOUR_HELP.format(debug=dbg) + small_mat)
+        if opts.shape == "auto":
+            # v0.19: misschien geen plat onderdeel, zoals een liggende as (de vormtoets kijkt naar de bovenrand en
+            # ziet dat niet altijd): de vrije vorm, en een draaideel als dat past; als ook die de foto's niet
+            # verklaart, de melding van het platte model
+            log(f"het platte model past niet (silhouet-IoU mediaan {stats_fit['iou_median']:.2f}): de vrije vorm "
+                "proberen")
+            return free_form(f"het platte model past niet bij de foto's (silhouet-IoU mediaan "
+                             f"{stats_fit['iou_median']:.2f})", min_iou=FREE_FALLBACK_IOU, fail_message=message)
+        raise ScanError(message)
     if issues:
         log("LET OP, resultaat onbetrouwbaar: " + "; ".join(issues))
         warnings[:0] = [f"onbetrouwbaar: {i}" for i in issues]

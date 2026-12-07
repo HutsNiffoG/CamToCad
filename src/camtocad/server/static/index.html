@@ -163,7 +163,7 @@
       <select id="vorm">
         <option value="auto">automatisch (plat model, anders de vorm als mesh)</option>
         <option value="plat">plat (parametrisch model met maten)</option>
-        <option value="vrij">niet plat: de vorm als mesh (STL, 3MF), met vlakken en cilinders (STEP)</option>
+        <option value="vrij">niet plat: de vorm als mesh (STL, 3MF), met vlakken en cilinders (STEP); een draaideel als model</option>
       </select>
       <label for="meetlijn">Meetlijn X</label>
       <span><input id="meetlijn" type="number" inputmode="decimal" step="0.05" min="95" max="105" placeholder="100,0"> mm</span>
@@ -523,11 +523,14 @@ async function load() {
         // welke bestanden er zijn: een vrije vorm (v0.17) heeft STL en 3MF, geen STEP of script, en (v0.18) de
         // herkende vlakken en cilinders als referentiegeometrie in een STEP
         const names = { "report.html": "rapport", "model.step": "STEP", "model.stl": "STL", "model.3mf": "3MF",
-                        "referentie.step": "vlakken en cilinders (STEP)", "model.py": "CadQuery-script" };
+                        "model.py": "CadQuery-script", "scan.stl": "scan (STL)", "scan.3mf": "scan (3MF)",
+                        "referentie.step": "vlakken en cilinders (STEP)" };
         const have = s.bestanden && s.bestanden.length ? s.bestanden : ["report.html", "model.step", "model.stl", "model.py"];
         body = Object.keys(names).filter((f) => have.includes(f))
           .map((f) => `<a href="scans/${s.id}/${f}">${names[f]}</a>`).join(" · ");
-        if (s.summary && s.summary.objectklasse && s.summary.objectklasse.startsWith("vrije vorm"))
+        if (s.summary && s.summary.draaideel)  // een draaideel uit de vrije vorm (v0.19)
+          body += `<div class="muted">draaideel: ${esc(s.summary.draaideel)}</div>`;
+        else if (s.summary && s.summary.objectklasse && s.summary.objectklasse.startsWith("vrije vorm"))
           body += `<div class="muted">vrije vorm: ${esc(s.summary.buitenmaten || "")}` +
             (s.summary.vormen ? `; ${esc(s.summary.vormen)}` : "") + `</div>`;
         if (s.summary && s.summary.betrouwbaarheid && s.summary.betrouwbaarheid !== "normaal")

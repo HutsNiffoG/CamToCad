@@ -544,6 +544,18 @@ AXES = {"X": np.array([1.0, 0.0, 0.0]), "Y": np.array([0.0, 1.0, 0.0]), "Z": np.
 NAME_RE = re.compile(r"^(vlak|boring|as|afronding|holle afronding|bol|kom|dikte|afstand|opening) \d+( Ø| R)?$")
 
 
+def u95(name: str, value: float, h: float) -> float:
+    """Indicatieve U95 (mm) van een maat uit een vlak, cilinder of bol, naar de roosterafstand `h` (mm) van de mesh:
+    een straal (naam op ' R'), een diameter (' Ø') of een afstand tussen vlakken (de rest). Getoetst op gerenderde
+    scans met textuur (rooster 0,5 mm): afstanden tussen vlakken tot 0,1 mm fout, diameters tot 0,25 mm, de straal
+    van een afronding over een kwart cirkel tot 0,4 mm."""
+    if name.endswith(" R"):
+        return 0.4 + 0.4 * h + 0.05 * value
+    if name.endswith(" Ø"):
+        return 0.2 + 0.4 * h + 0.005 * value
+    return 0.1 + 0.4 * h + 0.003 * value
+
+
 def is_bottom(s: Shape) -> bool:
     """Is dit het vlak op de mat (de onderkant van het onderdeel)?"""
     return s.kind == "vlak" and s.n[2] < -0.98 and abs(float(s.c[2]) if s.c is not None else -s.d) < 0.5

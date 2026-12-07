@@ -138,11 +138,48 @@ kritieke maten met een schuifmaat.</p>
     return {"json": jpath, "html": hpath}
 
 
+FREE_INTRO = ("Dit onderdeel is als <b>vrije vorm</b> verwerkt (uitvoerniveau 0): een mesh van de vorm, om te "
+              "3D-printen of als basis in een CAD-programma, met de buitenmaten. Geen parametrisch model met benoemde "
+              "maten; dat maakt de scan van platte onderdelen en van draaidelen.")
+TURNED_INTRO = ("Dit onderdeel is herkend als <b>draaideel</b> (uitvoerniveau 3): een parametrisch model, het profiel "
+                "rondgedraaid om de as, met benoemde maten. De scan zelf staat als mesh in scan.stl en scan.3mf.")
+
+
+def _profile_svg(turned: dict, width: int = 480, height: int = 300) -> str:
+    """Het profiel van een draaideel als tekening: langs de as, boven en onder de as, met per trap de diameter."""
+    pts = turned["profiel"]
+    length = max(t for t, _ in pts) or 1.0
+    rmax = max(r for _, r in pts) or 1.0
+    scale = min((width - 40) / length, (height - 60) / (2 * rmax))
+    x0, y0 = 20 + (width - 40 - scale * length) / 2, height / 2
+
+    def xy(t: float, r: float) -> str:
+        return f"{x0 + scale * t:.1f},{y0 - scale * r:.1f}"
+
+    poly = " ".join(xy(t, r) for t, r in pts) + " " + " ".join(xy(t, -r) for t, r in reversed(pts))
+    labels = []
+    stations, diameters = turned["grenzen_mm"], turned["diameters_mm"]
+    for k, d in enumerate(diameters):
+        tm = 0.5 * (stations[k] + stations[k + 1])
+        labels.append(f'<text x="{x0 + scale * tm:.1f}" y="{y0 - scale * d / 2 - 6:.1f}" text-anchor="middle">'
+                      f"Ø{d:g}</text>")
+        labels.append(f'<text x="{x0 + scale * tm:.1f}" y="{y0 + scale * d / 2 + 16:.1f}" text-anchor="middle" '
+                      f'class="muted">{stations[k + 1] - stations[k]:g}</text>')
+    return (f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="profiel van het draaideel" '
+            'style="width:100%;height:auto;border:1px solid var(--line);border-radius:6px">'
+            f'<line x1="10" y1="{y0}" x2="{width - 10}" y2="{y0}" stroke="currentColor" stroke-dasharray="6 4" '
+            'stroke-width="0.6" opacity="0.6"/>'
+            f'<polygon points="{poly}" fill="#99bddb" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>'
+            f'<g font-size="13" fill="currentColor">{"".join(labels)}</g></svg>')
+
+
 def write_freeform(out_dir: Path, data: dict, previews: dict[str, np.ndarray],
-                   shape_previews: dict[str, np.ndarray] | None = None) -> dict[str, Path]:
+                   shape_previews: dict[str, np.ndarray] | None = None,
+                   model_previews: dict[str, np.ndarray] | None = None) -> dict[str, Path]:
     """Rapport van een vrije vorm (v0.17, uitvoerniveau 0): JSON, en een HTML-pagina met aanzichten van de mesh (blauwgrijs
     = gemeten met stereo, oranje = alleen uit de silhouetten), de herkende vlakken, cilinders en bollen (v0.18), de maten
-    en de samenvatting."""
+    en de samenvatting. Is het een draaideel (v0.19, `data['draaideel']`), dan bovenaan het parametrische model: de
+    aanzichten `model_previews`, het profiel als tekening en de maten."""
     import base64
 
     import cv2
@@ -161,9 +198,26 @@ def write_freeform(out_dir: Path, data: dict, previews: dict[str, np.ndarray],
         return out
 
     figs = figures(previews)
-    rows = "".join(f"<tr><td>{html.escape(s['name'])}</td><td><b>{s['measured']:.2f}</b></td>"
-                   f"<td>± {s['u95']:.2f} (indicatief)</td><td class=\"muted\">{html.escape(s.get('reason', ''))}</td>"
-                   "</tr>" for s in data.get("dimensions", []))
+
+    def value_cell(s: dict) -> str:
+        if s.get("snapped"):
+            return (f"<td><b>{s['value']:g}</b></td><td>gemeten {s['measured']:.2f} ± {s['u95']:.2f} "
+                    "(indicatief)</td>")
+        return f"<td><b>{s['measured']:.2f}</b></td><td>± {s['u95']:.2f} (indicatief)</td>"
+
+    rows = "".join(f"<tr><td>{html.escape(s['name'])}</td>{value_cell(s)}"
+                   f"<td class=\"muted\">{html.escape(s.get('reason', ''))}</td></tr>"
+                   for s in data.get("dimensions", []))
+    turned = data.get("draaideel")
+    turned_html = ""
+    if turned:
+        turned_html = f"""<h2>Draaideel</h2>
+<p>{html.escape(turned['text'])}. Het model is het profiel hieronder, rondgedraaid om de as:
+<a href="model.step">model.step</a> (solid) en <a href="model.py">model.py</a> (CadQuery, met de maten als
+variabelen). {100 * turned['verklaard']:.0f}% van het met stereo gemeten oppervlak ligt binnen 0,5 mm van het model; in
+de foto's past het met een silhouet-IoU van {turned['silhouet_iou']:.4f}.</p>
+<div class="views">{''.join(figures(model_previews or {}))}<figure>{_profile_svg(turned)}<figcaption>profiel (langs de as,
+boven en onder de as)</figcaption></figure></div>"""
     shapes = data.get("vormen") or []
     shapes_html = ""
     if shapes:
@@ -183,7 +237,7 @@ def write_freeform(out_dir: Path, data: dict, previews: dict[str, np.ndarray],
         sure_html = table(sure) if sure else "<p>Geen vorm met genoeg stereo om op te vertrouwen.</p>"
         unsure_html = (f"<details><summary>{len(unsure)} onzekere vormen (alleen uit de silhouetten; niet in de maten "
                        f"en niet in de STEP)</summary>{table(unsure)}</details>") if unsure else ""
-        step = data.get("files", {}).get("step")
+        step = data.get("files", {}).get("referentie")
         shapes_html = f"""<h2>Vlakken, cilinders en bollen</h2>
 <p>In de mesh herkend en exact gefit (RANSAC, kleinste kwadraten).{
 f' In <a href="{html.escape(step)}">{html.escape(step)}</a> staan ze als referentiegeometrie: begrensde vlakken, '
@@ -203,7 +257,7 @@ silhouetten. Hun omhullende bestaat zelf uit vlakke stukken, en boven een vlakke
                     for v in data.get("files", {}).values())
     page = f"""<!doctype html>
 <html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cam-to-CAD vrije vorm</title>
+<title>Cam-to-CAD {'draaideel' if turned else 'vrije vorm'}</title>
 <style>
 :root {{ --bg:#fff; --fg:#1d232b; --muted:#5b6673; --line:#d8dde3; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --bg:#15191e; --fg:#e6e9ed; --muted:#9aa4af; --line:#2c333b; }} }}
@@ -219,12 +273,11 @@ figure {{ margin:0; }} figure img {{ width:100%; height:auto; border:1px solid v
   background:#fff; }} figcaption {{ color:var(--muted); font-size:.9rem; }}
 .key {{ display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:-1px; margin:0 4px 0 10px; }}
 </style></head><body><main>
-<h1>Cam-to-CAD: vrije vorm</h1>
+<h1>Cam-to-CAD: {'draaideel' if turned else 'vrije vorm'}</h1>
 <p class="muted">{html.escape(data.get('title', ''))}</p>
-<p>Dit onderdeel is als <b>vrije vorm</b> verwerkt (uitvoerniveau 0): een mesh van de vorm, om te 3D-printen of als
-basis in een CAD-programma, met de buitenmaten. Geen parametrisch model met benoemde maten; dat maakt de scan alleen
-van platte onderdelen.</p>
-<h2>Aanzichten</h2>
+<p>{TURNED_INTRO if turned else FREE_INTRO}</p>
+{turned_html}
+<h2>{'Scan (mesh)' if turned else 'Aanzichten'}</h2>
 <div class="views">{''.join(figs)}</div>
 <p class="muted"><span class="key" style="background:#99bddb"></span>gemeten met stereo
 <span class="key" style="background:#f5b873"></span>alleen uit de silhouetten: hier kan het model te vol zijn, waar

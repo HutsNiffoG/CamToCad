@@ -26,7 +26,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import primitives
+from . import primitives, turning
 from .mat import get_spec, rasterize_board
 from .pipeline import ScanOptions, demo_part, run_scan
 from .render import default_camera, look_at, place, render_view, tessellate
@@ -144,6 +144,14 @@ def lying_shaft():
     return c1.union(c2).union(c3).translate((-37.5, 0, 15))
 
 
+def upright_turned():
+    """Staand draaideel: voet Ø30 x 8, daarop een pen Ø16 tot 30 mm hoog, bovenaan een faas van 2 mm onder 45°."""
+    import cadquery as cq
+    base = cq.Workplane("XY").circle(15).extrude(8)
+    pin = cq.Workplane("XY").circle(8).extrude(30).faces(">Z").edges().chamfer(2)
+    return base.union(pin)
+
+
 def stapler():
     """Zoals een nietmachine: voet 130 x 36 x 10 met ronde hoeken, een gebogen arm erboven (30 breed) en een spleet
     van 8 mm tussen arm en voet, die alleen heel laag van opzij te zien is."""
@@ -199,8 +207,13 @@ OBJECTS = {
     "hoekblok": (corner_block, {"h": 8.0, "x": [60.0], "y": [35.0], "R": 1.0, "hx": [], "hy": [], "scherp": 2}),
     # niet plat (v0.17): de vrije vorm
     "koepel": (dome, _free(60.0, 60.0, 30.0, {"Ø": [60.0]})),
-    "as_liggend": (lying_shaft, _free(75.0, 30.0, 30.0, {"Ø": [14.0, 20.0, 30.0], "afstand": [10.0, 25.0, 40.0, 75.0],
-                                                         "dikte": [10.0]})),
+    "as_liggend": (lying_shaft, dict(_free(75.0, 30.0, 30.0, {"Ø": [14.0, 20.0, 30.0],
+                                                              "afstand": [10.0, 25.0, 40.0, 75.0], "dikte": [10.0]}),
+                                     draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0]},
+                                     **{"totale lengte": 75.0})),
+    "draai_staand": (upright_turned, dict(_free(30.0, 30.0, 30.0, {"Ø": [16.0, 30.0], "afstand": [8.0, 30.0]}),
+                                          draai={"diameter": [16.0, 30.0], "lengte": [8.0, 22.0], "faas": [2.0]},
+                                          **{"totale lengte": 30.0})),
     "nietmachine": (stapler, _free(130.0, 36.0, 44.07, {"R": [8.0], "afstand": [10.0, 30.0, 36.0, 125.0, 130.0],
                                                          "dikte": [10.0], "opening": [8.0]})),
     "beugel3d": (bracket_3d, _free(60.0, 40.0, 40.0, {"Ø": [8.0, 10.0], "dikte": [6.0], "afstand": [40.0, 60.0]})),
@@ -296,6 +309,8 @@ SCENARIOS = {
     "vrij_nietmachine": dict(BASE, object="nietmachine", vorm="vrij", texture=(0.35, 2.0)),
     "vrij_as": dict(BASE, object="as_liggend", vorm="vrij", texture=(0.35, 2.0)),
     "vrij_koepel": dict(BASE, object="koepel", vorm="vrij"),
+    # een draaideel (v0.19): de liggende as hierboven, en een staand draaideel met een faas
+    "draai_staand": dict(BASE, object="draai_staand", vorm="vrij", texture=(0.35, 2.0)),
 }
 # kleurscenario's die ook als grijsbeelden draaien (controle: wat geeft kleur extra, V8)
 GRAY_CONTROLS = ("blauw", "grijs_kleur")
@@ -558,6 +573,13 @@ def truth_of(name: str, value: float, t: dict) -> float | None:
     """De ware waarde van een maat uit het rapport (None: geen waarheid, bijv. een maat die er niet hoort)."""
     if name in t:  # bovenrand, trede
         return t[name]
+    if "draai" in t and turning.NAME_RE.match(name):  # een maat van een draaideel (v0.19)
+        what = "faas" if name.startswith("faas") else name.split()[0]
+        options = t["draai"].get("diameter" if what == "boring" else what) or []
+        if not options:
+            return None
+        c = min(options, key=lambda v: abs(v - value))
+        return c if abs(c - value) < 1.5 else None
     if "vrij" in t and primitives.NAME_RE.match(name):  # een maat uit een vorm van de vrije vorm (v0.18)
         what = name.split()[-1] if name.endswith((" Ø", " R")) else name.split()[0]
         options = t["vrij"].get(what) or []
@@ -611,6 +633,8 @@ def kind_of(name: str) -> str:
         return "vrije vorm"
     if primitives.NAME_RE.match(name):  # maten uit de vormen van een vrije vorm (v0.18)
         return "vorm Ø/R" if name.endswith((" Ø", " R")) else "vorm afstand"
+    if turning.NAME_RE.match(name):  # maten van een draaideel (v0.19)
+        return "draaideel"
     if name.startswith("verzinking"):
         return "verzinking"
     if name.startswith("kamerboring"):
@@ -631,7 +655,7 @@ def kind_of(name: str) -> str:
 
 
 KINDS = ("hoogte", "lengte", "gat", "verzinking", "kamerboring", "blind gat", "sleuf", "positie", "afronding",
-         "bovenrand", "trede", "vrije vorm", "vorm Ø/R", "vorm afstand")
+         "bovenrand", "trede", "vrije vorm", "vorm Ø/R", "vorm afstand", "draaideel")
 
 
 def _load(run_dir: Path, sc: str) -> tuple[dict | None, dict | None]:
