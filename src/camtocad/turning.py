@@ -24,7 +24,7 @@ from __future__ import annotations
 import inspect
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 
 import numpy as np
@@ -74,11 +74,12 @@ class Turned:
     diameters: list[float]
     chamfers: dict[int, tuple[float, float]] = field(default_factory=dict)
     bore: float = 0.0
-    from_plane: list[bool] = field(default_factory=list)  # per grens: uit een vlak (precies) of geschat
+    from_plane: list[bool] = field(default_factory=list)  # per grens: precies (een vlak, of de silhouetten) of geschat
     explained: float = 0.0
     used: list[str] = field(default_factory=list)  # de vormen die in het model zitten
     unexplained: list[str] = field(default_factory=list)  # betrouwbare vormen die het model niet verklaart
     notes: list[str] = field(default_factory=list)
+    source: str = "stereo"  # "stereo": uit de vormen in de mesh; "silhouetten": zonder stereo, op de silhouetten (v0.20)
 
     @property
     def length(self) -> float:
@@ -351,23 +352,61 @@ def _edge_distance(m) -> np.ndarray:
     return ((1.0 - EDGE_MIX) * sd_mat + EDGE_MIX * sd_obj).astype(np.float32)
 
 
-def refine_on_silhouettes(model: Turned, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray,
-                          log=None) -> Turned:
+class Silhouettes:
+    """De foto's om een draaideel op te fitten: per foto de pose, de afstand tot de rand (`_edge_distance`) en het
+    middelpunt van de camera. Rekent in het matassenstelsel; `R`, `t_pf` zetten het assenstelsel van het onderdeel
+    (onderdeel = R · mat + t) om."""
+
+    def __init__(self, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray):
+        self.poses = [pose for pose, _ in views]
+        self.sds = [_edge_distance(m) for _, m in views]
+        self.centers = [pose.center for pose in self.poses]
+        self.K, self.R, self.t_pf = K, R, t_pf
+
+    def to_mat(self, p: np.ndarray, a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return self.R.T @ (p - self.t_pf), self.R.T @ a
+
+    def to_part(self, p: np.ndarray, a: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return self.R @ p + self.t_pf, self.R @ a
+
+    def tangent(self, j: int, p: np.ndarray, a: np.ndarray, ts: np.ndarray, rs: np.ndarray):
+        """De twee raakpunten (per monster t, straal r) van de kijkstralen uit camera j aan de cilinder om de as
+        (matassenstelsel), en of ze bestaan (de camera staat buiten de cilinder)."""
+        A = p + np.outer(ts, a)
+        w = self.centers[j] - A
+        w_perp = w - np.outer(w @ a, a)
+        D = np.linalg.norm(w_perp, axis=1)
+        ok = D > rs * 1.05
+        u = w_perp / np.maximum(D, 1e-9)[:, None]
+        v = np.cross(a, u)
+        phi = np.arccos(np.clip(rs / np.maximum(D, 1e-9), -1.0, 1.0))
+        c, sn = (rs * np.cos(phi))[:, None], (rs * np.sin(phi))[:, None]
+        return np.concatenate([A + c * u + sn * v, A + c * u - sn * v]), np.concatenate([ok, ok])
+
+    def distance(self, j: int, P: np.ndarray) -> np.ndarray:
+        """De afstand (px, positief binnen) van de punten tot de rand in foto j."""
+        from .calib import project
+        from .freeform import _sample_image
+        uv, _ = project(P, self.poses[j], self.K)
+        return _sample_image(self.sds[j], uv)
+
+    def side_on(self, j: int, p: np.ndarray, a: np.ndarray, min_deg: float = 50.0) -> bool:
+        """Kijkt camera j van opzij naar de as (de kijkrichting minstens `min_deg` van de as)?"""
+        w = _unit(self.centers[j] - p)
+        return abs(float(w @ a)) < math.cos(math.radians(min_deg))
+
+
+def refine_on_silhouettes(model: Turned, sil: Silhouettes, free_direction: bool = False, gate_px: float = 3.0,
+                          max_change: float = 1.0, log=None) -> Turned:
     """De diameters (en de plaats van de as) op de silhouetten in de foto's. Een cilinder raakt de kijkstralen vanuit
     een camera in twee punten, en daar ligt in die foto de rand tussen onderdeel en zekere mat. Per trap, per foto en
     op een paar plaatsen langs de trap moeten die raakpunten dus op die rand liggen: kleinste kwadraten (robuust) op de
-    subpixel-afstand tot de rand (freeform.signed_distance). De mesh zelf is daar minder precies: waar de stereo meet,
-    ligt hij een fractie binnen het oppervlak, waar alleen de silhouetten iets zeggen een fractie erbuiten.
-    `R`, `t_pf`: het assenstelsel van het onderdeel (onderdeel = R · mat + t)."""
+    subpixel-afstand tot de rand. De mesh zelf is daar minder precies: waar de stereo meet, ligt hij een fractie binnen
+    het oppervlak, waar alleen de silhouetten iets zeggen een fractie erbuiten. `free_direction`: ook de richting van
+    de as (een liggende as die op twee diameters rust, ligt een fractie scheef)."""
     from scipy.optimize import least_squares
-
-    from .calib import project
-    from .freeform import _sample_image
-    a = R.T @ model.a  # in het matassenstelsel
-    p = R.T @ (model.p - t_pf)
+    p, a = sil.to_mat(model.p, model.a)
     e1, e2 = _basis(a)
-    sds = [_edge_distance(m) for _, m in views]
-    centers = [pose.center for pose, _ in views]
     samples = []  # (trap, t)
     for k in range(len(model.diameters)):
         lo, hi = model.stations[k], model.stations[k + 1]
@@ -377,64 +416,418 @@ def refine_on_silhouettes(model: Turned, views, K: np.ndarray, R: np.ndarray, t_
         return model
     ks = np.array([k for k, _ in samples])
     ts = np.array([t for _, t in samples])
+    k0 = 4 if free_direction else 2
 
-    def tangent_points(x, j):
-        """De raakpunten (2 per monster) voor foto j, of None waar de camera binnen de cilinder zou staan."""
-        off, r = x[:2], np.abs(x[2:])[ks]
-        A = p + off[0] * e1 + off[1] * e2 + np.outer(ts, a)
-        w = centers[j] - A
-        w_perp = w - np.outer(w @ a, a)
-        D = np.linalg.norm(w_perp, axis=1)
-        ok = D > r * 1.05
-        u = w_perp / np.maximum(D, 1e-9)[:, None]
-        v = np.cross(a, u)
-        phi = np.arccos(np.clip(r / np.maximum(D, 1e-9), -1.0, 1.0))
-        P1 = A + (r * np.cos(phi))[:, None] * u + (r * np.sin(phi))[:, None] * v
-        P2 = A + (r * np.cos(phi))[:, None] * u - (r * np.sin(phi))[:, None] * v
-        return np.concatenate([P1, P2]), np.concatenate([ok, ok])
+    def axis(x):
+        aa = _unit(a + x[2] * e1 + x[3] * e2) if free_direction else a
+        return p + x[0] * e1 + x[1] * e2, aa
 
-    def residuals(x, masks=None):
-        out = []
-        for j, (pose, _) in enumerate(views):
-            P, ok = tangent_points(x, j)
-            uv, _ = project(P, pose, K)
-            d = _sample_image(sds[j], uv)
-            if masks is not None:
-                d = np.where(masks[j], d, 0.0)
-            else:
-                d = np.where(ok, d, 0.0)
-            out.append(d)
-        return np.concatenate(out)
+    def residuals(x, masks):
+        pp, aa = axis(x)
+        r = np.abs(x[k0:])[ks]
+        return np.concatenate([np.where(masks[j], sil.distance(j, sil.tangent(j, pp, aa, ts, r)[0]), 0.0)
+                               for j in range(len(sil.poses))])
 
-    x0 = np.concatenate([[0.0, 0.0], np.asarray(model.diameters, float) / 2])
+    x0 = np.concatenate([np.zeros(k0), np.asarray(model.diameters, float) / 2])
     # alleen raakpunten die nu al dicht bij een rand liggen, boven de mat (bij de mat is de rand onzeker), en zichtbaar
     masks = []
-    for j in range(len(views)):
-        P, ok = tangent_points(x0, j)
-        uv, _ = project(P, views[j][0], K)
-        d = _sample_image(sds[j], uv)
-        masks.append(ok & (np.abs(d) < 3.0) & (P[:, 2] > 2.0))
+    for j in range(len(sil.poses)):
+        P, ok = sil.tangent(j, p, a, ts, (x0[k0:])[ks])
+        masks.append(ok & (np.abs(sil.distance(j, P)) < gate_px) & (P[:, 2] > 2.0))
     n = int(sum(m.sum() for m in masks))
     if n < 10 * len(model.diameters):
         return model
-    sol = least_squares(lambda x: residuals(x, masks), x0, loss="soft_l1", f_scale=0.5, max_nfev=50)
-    r_new = np.abs(sol.x[2:])
+    sol = least_squares(lambda x: residuals(x, masks), x0, loss="soft_l1", f_scale=0.5, max_nfev=60)
+    r_new = np.abs(sol.x[k0:])
     # alleen een trap met genoeg raakpunten (een korte trap naast een grote kraag is in veel foto's verborgen)
     counts = np.zeros(len(model.diameters))
     for m in masks:
         np.add.at(counts, np.concatenate([ks, ks])[m], 1)
     diameters = [2 * float(r_new[k]) if counts[k] >= 20 else model.diameters[k] for k in range(len(model.diameters))]
-    if any(abs(dn - do) > 1.0 for dn, do in zip(diameters, model.diameters)):
-        return model  # te ver van de mesh: liever niet
-    off = sol.x[:2]
-    shift = R @ (off[0] * e1 + off[1] * e2)  # in het assenstelsel van het onderdeel
+    if any(abs(dn - do) > max_change for dn, do in zip(diameters, model.diameters)):
+        return model  # te ver van het begin: liever niet
+    pp, aa = axis(sol.x)
+    # de begin-kant blijft op dezelfde plaats langs de as
+    pp = pp + float((p - pp) @ aa) * aa
+    p_part, a_part = sil.to_part(pp, aa)
     if log is not None:
         log("draaideel: diameters op de silhouetten " + ", ".join(
             f"{do:.3f} → {dn:.3f}" for do, dn in zip(model.diameters, diameters))
-            + f" ({n} raakpunten, as {np.linalg.norm(shift):.3f} mm verschoven)")
-    return Turned(p=model.p + shift, a=model.a, stations=model.stations, diameters=diameters, chamfers=model.chamfers,
+            + f" ({n} raakpunten, as {np.linalg.norm(p_part - model.p):.3f} mm verschoven)")
+    return Turned(p=p_part, a=a_part, stations=model.stations, diameters=diameters, chamfers=model.chamfers,
                   bore=model.bore, from_plane=model.from_plane, explained=model.explained, used=model.used,
-                  unexplained=model.unexplained, notes=model.notes)
+                  unexplained=model.unexplained, notes=model.notes, source=model.source)
+
+
+def _inside_convex(Q: np.ndarray, poly: np.ndarray) -> np.ndarray:
+    """Liggen de punten Q binnen een convexe veelhoek (hoekpunten op volgorde)?"""
+    d = np.roll(poly, -1, axis=0) - poly
+    cross = d[:, 0] * (Q[:, None, 1] - poly[:, 1]) - d[:, 1] * (Q[:, None, 0] - poly[:, 0])
+    return np.all(cross >= 0, axis=1) | np.all(cross <= 0, axis=1)
+
+
+RING_N = 72  # punten per randcirkel (de koorde ligt hooguit 0,014 mm binnen een cirkel van Ø 30)
+
+
+def _ring(a: np.ndarray) -> np.ndarray:
+    e1, e2 = _basis(a)
+    th = np.linspace(0.0, 2 * np.pi, RING_N, endpoint=False)
+    return np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
+
+
+def _outline(sil: Silhouettes, pose, p: np.ndarray, a: np.ndarray, ring: np.ndarray, rings, step_px: float = 0.5):
+    """De projectie van een convex stuk draaideel (randcirkels (t, r) om de as door p in de richting a, in het
+    matassenstelsel) in een foto: de omhullende (hoekpunten), en langs de omtrek om de halve pixel de punten in de
+    foto met hun plaats in 3D. None als het stuk (deels) achter de camera ligt."""
+    from scipy.spatial import ConvexHull
+
+    from .calib import project
+    P3 = np.concatenate([p + t * a + r * ring for t, r in rings])
+    uv, z = project(P3, pose, sil.K)
+    if not np.all(z > 0):
+        return None
+    hv = ConvexHull(uv).vertices
+    A2, A3 = uv[hv], P3[hv]
+    B2, B3 = np.roll(A2, -1, axis=0), np.roll(A3, -1, axis=0)
+    n = np.maximum(1, np.ceil(np.linalg.norm(B2 - A2, axis=1) / step_px).astype(int))
+    e = np.repeat(np.arange(len(hv)), n)
+    f = ((np.arange(int(n.sum())) - np.repeat(np.cumsum(n) - n, n)) / np.repeat(n, n))[:, None]
+    return A2, A2[e] + f * (B2 - A2)[e], A3[e] + f * (B3 - A3)[e]
+
+
+def _step_rings(stations, radii, chamfers, k: int) -> list[tuple[float, float]]:
+    """De randcirkels (t, r) van trap k als convex stuk: een cilinder, met een faas op de hoek van de grootste trap."""
+    t0, t1, r = stations[k], stations[k + 1], radii[k]
+    c0 = chamfers.get(k, (0.0, 0.0)) if k == 0 or r > radii[k - 1] else (0.0, 0.0)
+    c1 = chamfers.get(k + 1, (0.0, 0.0)) if k + 1 == len(radii) or r > radii[k + 1] else (0.0, 0.0)
+    rings = [(t0, r - c0[1]), (t0 + c0[0], r)] if c0[0] > 0 else [(t0, r)]
+    return rings + ([(t1 - c1[0], r), (t1, r - c1[1])] if c1[0] > 0 else [(t1, r)])
+
+
+def outline_fit(model: Turned, sil: Silhouettes, clip: float = 4.5) -> tuple[float, float]:
+    """Hoe goed de omtrek van het model in de foto's op de rand ligt: langs de omtrek van alle trappen samen (om de
+    halve pixel, meer dan 2 mm boven de mat) de gemeten afstand tot de rand. Geeft de rms (px, afgekapt) en het deel
+    binnen 1 px. Scherper dan de silhouet-IoU: een getrapt profiel om een gebogen vorm (een koepel) past in de IoU
+    bijna even goed als de mesh, maar de hoeken van de trappen liggen pixels naast de rand."""
+    from .freeform import _sample_image
+    p, a = sil.to_mat(model.p, model.a)
+    ring = _ring(a)
+    radii = [d / 2 for d in model.diameters]
+    vals = []
+    for j, pose in enumerate(sil.poses):
+        pieces = [_outline(sil, pose, p, a, ring, _step_rings(model.stations, radii, model.chamfers, k))
+                  for k in range(len(radii))]
+        pieces = [o for o in pieces if o is not None]
+        for k, (_, q2, q3) in enumerate(pieces):
+            keep = q3[:, 2] > 2.0
+            for m, other in enumerate(pieces):
+                if m != k:
+                    keep &= ~_inside_convex(q2, other[0])
+            d = _sample_image(sil.sds[j], q2[keep])
+            vals.append(d[np.abs(d) < 1e3])
+    d = np.clip(np.concatenate(vals), -clip, clip) if vals else np.zeros(0)
+    if not len(d):
+        return float("nan"), 0.0
+    return float(np.sqrt(np.mean(d * d))), float(np.mean(np.abs(d) < 1.0))
+
+
+END_CHAMFERS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)  # fazen onder 45° die aan een uiteinde geprobeerd worden (mm)
+
+
+def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_start: bool = False,
+                    log=None) -> Turned:
+    """De grenzen (schouders en uiteinden) op de silhouetten, één voor één. Elke trap is een convex stuk (een
+    cilinder, aan een uiteinde eventueel met een faas onder 45°); zijn projectie in een foto is de convexe omhullende
+    van zijn geprojecteerde randcirkels, en de omtrek van het model is die van alle trappen samen (de twee trappen aan
+    de grens schuiven mee, de rest ligt vast). Op die omtrek moet in elke foto de rand liggen: per kandidaat-grens (en
+    faas) de som van de gemeten afstanden tot de rand in kwadraat (afgekapt op 4,5 px), langs de omtrek om de halve
+    pixel, binnen het venster om de grens en boven de mat. Het meeste zegt de achterste boog van de rand van de
+    grootste trap (die schuift mee met de grens); de raakpunten langs de trap zelf veel minder (de rand van een ellips
+    loopt daar evenwijdig aan de as). `fixed_start`: de begin-kant ligt vast (de onderkant van een staand draaideel,
+    op de mat)."""
+    from .freeform import _sample_image
+    p, a = sil.to_mat(model.p, model.a)
+    ring = _ring(a)
+    st = list(model.stations)
+    radii = [d / 2 for d in model.diameters]
+    chamfers = dict(model.chamfers)
+    clip = 4.5
+    moved = []
+
+    def outline(pose, rings):
+        return _outline(sil, pose, p, a, ring, rings)
+
+    def step_rings(k):
+        return _step_rings(st, radii, chamfers, k)
+
+    def others(i):
+        """Per foto de projecties van de trappen die niet aan grens i liggen (die liggen vast tijdens de zoektocht):
+        een punt van de omtrek dat daarbinnen valt, ligt niet op de omtrek van het onderdeel (van boven ligt een pen
+        binnen het silhouet van zijn voet)."""
+        out = []
+        for pose in sil.poses:
+            polys = []
+            for k in range(len(radii)):
+                if k not in (i - 1, i):
+                    o = outline(pose, step_rings(k))
+                    if o is not None:
+                        polys.append(o[0])
+            out.append(polys)
+        return out
+
+    def cost_grid(cands, sizes, big, small, sgn, t_big, t_small, lo, hi, fixed, every=1):
+        cost = np.zeros((len(sizes), len(cands)))
+        for j in range(0, len(sil.poses), every):
+            pose = sil.poses[j]
+            for k, tc in enumerate(cands):
+                o_small = outline(pose, [(tc, small), (t_small, small)]) if small > 0 else None
+                for ci, c in enumerate(sizes):
+                    o_big = outline(pose, [(t_big, big), (tc - sgn * c, big)] + ([(tc, big - c)] if c > 0 else []))
+                    if o_big is None:
+                        continue
+                    q2, q3 = o_big[1], o_big[2]
+                    if o_small is not None:  # de omtrek van de twee samen
+                        keep = ~_inside_convex(q2, o_small[0])
+                        keep_s = ~_inside_convex(o_small[1], o_big[0])
+                        q2 = np.concatenate([q2[keep], o_small[1][keep_s]])
+                        q3 = np.concatenate([q3[keep], o_small[2][keep_s]])
+                    for poly in fixed[j]:  # en van de rest van het onderdeel
+                        keep = ~_inside_convex(q2, poly)
+                        q2, q3 = q2[keep], q3[keep]
+                    tq = (q3 - p) @ a
+                    m = _sample_image(sil.sds[j], q2[(q3[:, 2] > 2.0) & (tq > lo) & (tq < hi)])
+                    m = np.clip(m[np.abs(m) < 1e3], -clip, clip)
+                    cost[ci, k] += float((m * m).sum())
+        return cost
+
+    for i in range(len(st)):
+        if i == 0 and fixed_start:
+            continue
+        left = radii[i - 1] if i > 0 else 0.0
+        right = radii[i] if i < len(radii) else 0.0
+        big, small = max(left, right), min(left, right)
+        sgn = 1.0 if left > right else -1.0  # van de grote trap naar de grens
+        # de andere grens van de grote en van de kleine trap
+        t_big = st[i - 1] if sgn > 0 else st[i + 1]
+        t_small = (st[i + 1] if sgn > 0 else st[i - 1]) if small > 0 else 0.0
+        sizes = [0.0] + ([c for c in END_CHAMFERS if c < 0.6 * big] if small == 0.0 else [])
+        if small == 0.0 and window < 2.0:  # een tweede ronde: alleen fazen dicht bij die uit de eerste
+            c0 = chamfers.get(i, (0.0, 0.0))[0]
+            sizes = [c for c in sizes if abs(c - c0) <= 0.5 + 1e-9]
+        t_new, ci = st[i], None
+        fixed = others(i)
+        for _ in range(4):  # ligt het minimum op de rand van het venster, dan het venster daarheen en opnieuw
+            lo = t_new - min(window, 0.45 * (t_new - st[i - 1])) if i > 0 else t_new - window
+            hi = t_new + min(window, 0.45 * (st[i + 1] - t_new)) if i + 1 < len(st) else t_new + window
+            grid = np.arange(lo + 0.3, hi - 0.3 + 1e-9, 0.2)
+            if len(grid) < 3:
+                break
+            cost = cost_grid(grid, sizes, big, small, sgn, t_big, t_small, lo, hi, fixed, every=2)  # grof
+            if not np.any(cost > 0):
+                break
+            ci, k = np.unravel_index(int(np.argmin(cost)), cost.shape)
+            t_new = float(grid[k])
+            if 0 < k < len(grid) - 1:
+                break
+        if ci is None:
+            continue
+        lo = t_new - min(window, 0.45 * (t_new - st[i - 1])) if i > 0 else t_new - window
+        hi = t_new + min(window, 0.45 * (st[i + 1] - t_new)) if i + 1 < len(st) else t_new + window
+        for step in (0.05, 0.01):  # grof naar fijn
+            grid = t_new + step * np.arange(-4, 5)
+            cost_f = cost_grid(grid, [sizes[ci]], big, small, sgn, t_big, t_small, lo, hi, fixed)[0]
+            t_new = float(grid[int(np.argmin(cost_f))])
+        moved.append((i, st[i], t_new))
+        st[i] = t_new
+        if sizes[ci] > 0:
+            chamfers[i] = (float(sizes[ci]), float(sizes[ci]))
+        else:
+            chamfers.pop(i, None)
+    if any(st[k + 1] - st[k] < 0.5 for k in range(len(st) - 1)):
+        return model
+    t0 = st[0]
+    p_new = model.p + t0 * model.a
+    precise = list(model.from_plane) or [False] * len(st)
+    for i, _, _ in moved:  # een grens op de silhouetten is even precies als een uit een vlak
+        precise[i] = True
+    if fixed_start:  # en de onderkant op de mat ook
+        precise[0] = True
+    if log is not None and moved:
+        log("draaideel: grenzen op de silhouetten " + ", ".join(f"{a_:.2f} → {b_:.2f}" for _, a_, b_ in moved)
+            + "".join(f"; faas {c[0]:g} mm aan {'het begin' if i == 0 else 'het eind'}"
+                      for i, c in chamfers.items()))
+    return Turned(p=p_new, a=model.a, stations=[x - t0 for x in st], diameters=model.diameters,
+                  chamfers=chamfers, bore=model.bore, from_plane=precise, explained=model.explained,
+                  used=model.used, unexplained=model.unexplained, notes=model.notes, source=model.source)
+
+
+def simplify(model: Turned, max_fill_mm: float = 4.0, same_d: float = 0.6) -> Turned:
+    """Het eenvoudigste profiel: buren met (bijna) dezelfde diameter worden één trap, en een kort trapje waarvan de
+    diameter tussen die van zijn buren ligt, is de opvulling van een binnenhoek (die zien de silhouetten niet: de
+    omhullende is daar te vol, nooit te dun) en gaat op in de kleinste buur."""
+    st, d = list(model.stations), list(model.diameters)
+    changed = True
+    while changed and len(d) > 1:
+        changed = False
+        for k in range(len(d) - 1):
+            if abs(d[k] - d[k + 1]) < same_d:
+                w0, w1 = st[k + 1] - st[k], st[k + 2] - st[k + 1]
+                d[k] = (d[k] * w0 + d[k + 1] * w1) / (w0 + w1)
+                del d[k + 1], st[k + 1]
+                changed = True
+                break
+        if changed:
+            continue
+        for k in range(1, len(d) - 1):
+            if min(d[k - 1], d[k + 1]) < d[k] < max(d[k - 1], d[k + 1]) and st[k + 1] - st[k] < max_fill_mm:
+                if d[k - 1] < d[k + 1]:  # de kleinste buur links: die loopt door tot de volgende grens
+                    del st[k]
+                else:
+                    del st[k + 1]
+                del d[k]
+                changed = True
+                break
+    if len(d) == len(model.diameters):
+        return model
+    return Turned(p=model.p, a=model.a, stations=st, diameters=d, chamfers={}, bore=model.bore,
+                  from_plane=[False] * len(st), explained=model.explained, used=model.used,
+                  unexplained=model.unexplained, notes=model.notes, source=model.source)
+
+
+SIL_BIN_MM = 0.5  # stapjes langs de as voor het startprofiel uit de mesh
+SIL_SAME_R = 0.5  # zo dicht bij elkaar liggende stralen horen bij één trap (mm, plus 2%)
+SIL_MIN_STEP_MM = 2.0  # een kortere trap in het startprofiel is een overgang (een schouder die de mesh afrondt)
+SIL_MAX_STEPS = 8
+SIL_MIN_OUTLINE = 0.9  # zoveel van de omtrek van het profiel binnen 1 px van de rand in de foto's (de draaidelen: 97-99%,
+# een getrapt profiel om de koepel: hooguit 80%)
+SIL_MIN_SHARE = 0.4  # zoveel van de mesh moet binnen 1 mm van het startprofiel liggen (de juiste oriëntatie: 66-74%,
+# de verkeerde 11-15%; de omhullende vult onder een liggende as en in binnenhoeken)
+
+
+def initial_profile(mesh: Mesh, axis: str) -> Turned | None:
+    """Een startprofiel uit de mesh, zonder stereo: de as langs X (liggend) of Z (staand). De straal per stapje langs de
+    as is de halve breedte van de mesh daar (de breedte zien de foto's van boven als rand, ook zonder textuur; de
+    hoogte van een liggende as niet), en een liggende as rust op zijn grootste diameter."""
+    V = mesh.V
+    a = AXES[axis]
+    if axis == "X":
+        yc = 0.5 * float(np.sum(np.percentile(V[:, 1], [0.2, 99.8])))
+        t, rad = V[:, 0], np.abs(V[:, 1] - yc)
+    else:
+        xc = 0.5 * float(np.sum(np.percentile(V[:, 0], [0.2, 99.8])))
+        yc = 0.5 * float(np.sum(np.percentile(V[:, 1], [0.2, 99.8])))
+        t, rad = V[:, 2], np.hypot(V[:, 0] - xc, V[:, 1] - yc)
+    t_lo, t_hi = np.percentile(t, [0.2, 99.8])
+    edges = np.arange(t_lo, t_hi + SIL_BIN_MM, SIL_BIN_MM)
+    idx = np.digitize(t, edges) - 1
+    r = np.full(len(edges) - 1, np.nan)
+    for b in range(len(r)):
+        sel = idx == b
+        if sel.sum() >= 5:
+            r[b] = np.percentile(rad[sel], 99)
+    groups: list[list[int]] = []
+    for b in range(len(r)):
+        if not np.isfinite(r[b]):
+            continue
+        if groups and abs(r[b] - float(np.median(r[groups[-1]]))) < SIL_SAME_R + 0.02 * r[b] and b - groups[-1][-1] <= 2:
+            groups[-1].append(b)
+        else:
+            groups.append([b])
+    groups = [g for g in groups if len(g) * SIL_BIN_MM >= SIL_MIN_STEP_MM]
+    merged: list[list[int]] = []
+    for g in groups:
+        if merged and abs(float(np.median(r[g])) - float(np.median(r[merged[-1]]))) < SIL_SAME_R:
+            merged[-1] = merged[-1] + g
+        else:
+            merged.append(g)
+    if not merged or len(merged) > SIL_MAX_STEPS:
+        return None
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    radii = [float(np.median(r[g])) for g in merged]
+    stations = [float(t_lo)]
+    for k in range(len(merged) - 1):
+        stations.append(0.5 * (centers[merged[k][-1]] + centers[merged[k + 1][0]]))
+    stations.append(float(t_hi))
+    if axis == "X":
+        p = np.array([stations[0], yc, max(radii)])
+    else:
+        p = np.array([xc, yc, stations[0]])
+    t0 = stations[0]
+    return Turned(p=p, a=a.copy(), stations=[x - t0 for x in stations], diameters=[2 * r_ for r_ in radii],
+                  from_plane=[False] * len(stations), source="silhouetten")
+
+
+def _on_mat(model: Turned, sil: Silhouettes) -> Turned:
+    """Een staand draaideel staat met zijn begin-kant op de mat: daar is de hoogte 0 (de onderkant van de mesh ligt
+    een fractie hoger of lager: daar is de rand onzeker)."""
+    p, a = sil.to_mat(model.p, model.a)
+    if abs(float(a[2])) < 0.9:
+        return model
+    dt = -float(p[2]) / float(a[2])
+    p_part, _ = sil.to_part(p + dt * a, a)
+    return replace(model, p=p_part, stations=[0.0] + [x - dt for x in model.stations[1:]])
+
+
+def _mesh_on_profile(mesh: Mesh, model: Turned, tol: float = 1.0) -> float:
+    """Welk deel van de hoekpunten van de mesh binnen `tol` mm van het rondgedraaide profiel ligt."""
+    d = mesh.V - model.p
+    t = d @ model.a
+    rho = np.linalg.norm(d - np.outer(t, model.a), axis=1)
+    return float(np.mean(profile_distance(t, rho, model.profile(), closed=False) < tol))
+
+
+def _fit_on_silhouettes(model: Turned, sil: Silhouettes, lying: bool, log=None) -> Turned:
+    model = refine_on_silhouettes(model, sil, free_direction=lying, gate_px=4.0, max_change=3.0)
+    model = simplify(model)
+    model = refine_stations(model, sil, fixed_start=not lying)
+    model = simplify(model)
+    model = refine_on_silhouettes(model, sil, free_direction=lying, gate_px=3.0, max_change=1.0)
+    model = refine_stations(model, sil, window=1.0, fixed_start=not lying, log=log)
+    return refine_on_silhouettes(model, sil, free_direction=lying, gate_px=3.0, max_change=1.0, log=log)
+
+
+def from_silhouettes(mesh: Mesh, sil: Silhouettes, log=None) -> tuple[list[Turned], str]:
+    """Draaideel zonder stereo (v0.20): voor een liggende (X) en een staande (Z) as een startprofiel uit de mesh, dan
+    de diameters en de as, de grenzen, en nog eens de diameters op de silhouetten. Bij een staand draaideel vult de
+    omhullende een binnenhoek die naar boven open is (boven een brede voet naast een smalle pen): van boven kijkt geen
+    foto erlangs. Een trap daar met een diameter tussen die van zijn buren kan dus opvulling zijn: dan ook het profiel
+    zonder die trap. Een profiel telt alleen als zijn omtrek in de foto's op de rand ligt (`outline_fit`: minstens 90%
+    binnen 1 px; dat deel staat in `explained`): een getrapt profiel om een gebogen vorm valt zo af. Geeft de
+    kandidaten, de eenvoudigste eerst (de pijplijn kiest er een op de silhouet-IoU), en anders waarom niet."""
+    out, why = [], "op de silhouetten geen profiel met trappen gevonden"
+    for axis in ("X", "Z"):
+        model = initial_profile(mesh, axis)
+        if model is None:
+            continue
+        lying = axis == "X"
+        if not lying:
+            model = _on_mat(model, sil)
+        model = refine_on_silhouettes(model, sil, free_direction=lying, gate_px=4.0, max_change=3.0)
+        share = _mesh_on_profile(mesh, model)
+        if share < SIL_MIN_SHARE:  # de andere oriëntatie: de mesh ligt niet om deze as
+            if log is not None:
+                log(f"draaideel {model.orientation()}: niet verder, {100 * share:.0f}% van de mesh ligt op het profiel")
+            continue
+        fits = [_fit_on_silhouettes(model, sil, lying, log=log)]
+        if not lying:
+            plain = simplify(fits[0], max_fill_mm=math.inf)
+            if len(plain.diameters) < len(fits[0].diameters):
+                if log is not None:
+                    log("draaideel: ook zonder de trappen die opvulling van een binnenhoek kunnen zijn")
+                fits.insert(0, _fit_on_silhouettes(plain, sil, lying, log=log))
+        for m in fits:
+            if len(m.diameters) > SIL_MAX_STEPS:
+                continue
+            rms, on_edge = outline_fit(m, sil)
+            if log is not None:
+                log(f"draaideel ({m.orientation()}, {len(m.diameters)} trap{'pen' if len(m.diameters) > 1 else ''}): "
+                    f"{100 * on_edge:.0f}% van de omtrek binnen 1 px van de rand in de foto's (rms {rms:.2f} px)")
+            if on_edge < SIL_MIN_OUTLINE:
+                why = (f"het beste profiel met trappen ligt in de foto's maar voor {100 * on_edge:.0f}% binnen 1 px van "
+                       f"de rand (een draaideel: 97-99%); de vorm is waarschijnlijk gebogen")
+                continue
+            out.append(replace(m, explained=on_edge))
+    return out, why
 
 
 def profile_distance(t: np.ndarray, rho: np.ndarray, pts: list[tuple[float, float]], closed: bool) -> np.ndarray:
@@ -473,6 +866,10 @@ def surface_mesh(model: Turned, n_theta: int = 96) -> Mesh:
 
 # ----------------------------------------------------------------------------- maten, model en script
 
+END_TRADEOFF_MM = 0.4  # op de silhouetten passen een faas aan een uiteinde en de plaats van dat uiteinde bijna even
+CHAMFER_TRADEOFF_MM = 0.5  # goed bij 0,5 mm meer faas en 0,4 mm verder (§3v): zoveel extra in hun U95
+
+
 def u95_turned(kind: str, value: float, h: float, precise: bool = True) -> float:
     """Indicatieve U95 (mm) van een maat van een draaideel, naar de roosterafstand `h` (mm) van de mesh: een
     'diameter', een 'faas' of de 'plaats' van een grens vanaf de begin-kant (`precise`: beide grenzen komen uit een
@@ -501,29 +898,34 @@ def measure(model: Turned, h: float, threshold: float = 0.8, imperial: bool = Fa
     diam = [do(f"diameter {k + 1}", d, u95_turned("diameter", d, h), "diameter").value
             for k, d in enumerate(model.diameters)]
     stations = [0.0]
+    last = len(model.stations) - 1
+    traded = {i for i in (0, last) if model.source == "silhouetten" and i in model.chamfers}
     for i in range(1, len(model.stations)):
         precise = model.from_plane[0] and model.from_plane[i]
         u = u95_turned("plaats", model.stations[i], h, precise)
+        if 0 in traded or i in traded:  # een uiteinde met een faas op de silhouetten (alles telt vanaf de begin-kant)
+            u += END_TRADEOFF_MM
         name = "totale lengte" if i == len(model.stations) - 1 else f"grens {i}"
         stations.append(do(name, model.stations[i], u, "plaats").value)
     chamfers = {}
     for i, (length, depth) in model.chamfers.items():
         where = "begin" if i == 0 else "eind" if i == len(model.stations) - 1 else f"grens {i}"
         angle = math.degrees(math.atan2(depth, length))
+        extra = CHAMFER_TRADEOFF_MM if model.source == "silhouetten" else 0.0
         if abs(angle - 45.0) < 10.0:  # een faas onder 45°: één maat
-            c = do(f"faas {where}", 0.5 * (length + depth), u95_turned("faas", 0.5 * (length + depth), h),
+            c = do(f"faas {where}", 0.5 * (length + depth), u95_turned("faas", 0.5 * (length + depth), h) + extra,
                    "faas").value
             chamfers[i] = (c, c)
         else:
-            lg = do(f"faas {where} lengte", length, u95_turned("faas", length, h), "faas").value
-            dp = do(f"faas {where} diepte", depth, u95_turned("faas", depth, h), "faas").value
+            lg = do(f"faas {where} lengte", length, u95_turned("faas", length, h) + extra, "faas").value
+            dp = do(f"faas {where} diepte", depth, u95_turned("faas", depth, h) + extra, "faas").value
             chamfers[i] = (lg, dp)
     bore = model.bore
     if bore > 0:
         bore = do("boring diameter", bore, u95_turned("diameter", bore, h) + 0.2, "diameter").value
     out = Turned(p=model.p, a=model.a, stations=stations, diameters=diam, chamfers=chamfers, bore=bore,
                  from_plane=model.from_plane, explained=model.explained, used=model.used,
-                 unexplained=model.unexplained, notes=model.notes)
+                 unexplained=model.unexplained, notes=model.notes, source=model.source)
     if any(out.stations[i + 1] <= out.stations[i] for i in range(len(out.stations) - 1)):
         return model, snaps  # snappen zou grenzen laten samenvallen: het ongesnapte model
     return out, snaps

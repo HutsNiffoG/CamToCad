@@ -311,6 +311,9 @@ SCENARIOS = {
     "vrij_koepel": dict(BASE, object="koepel", vorm="vrij"),
     # een draaideel (v0.19): de liggende as hierboven, en een staand draaideel met een faas
     "draai_staand": dict(BASE, object="draai_staand", vorm="vrij", texture=(0.35, 2.0)),
+    # zonder textuur (v0.20): geen stereo, dus het profiel rechtstreeks op de silhouetten
+    "draai_glad_as": dict(BASE, object="as_liggend", vorm="vrij"),
+    "draai_glad_staand": dict(BASE, object="draai_staand", vorm="vrij"),
 }
 # kleurscenario's die ook als grijsbeelden draaien (controle: wat geeft kleur extra, V8)
 GRAY_CONTROLS = ("blauw", "grijs_kleur")

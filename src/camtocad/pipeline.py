@@ -37,6 +37,7 @@ FREE_IOU = 0.98  # auto: is het onderdeel niet plat en past het platte model min
 FREE_FALLBACK_IOU = 0.93  # auto (v0.19): past het platte model niet, dan de vrije vorm als die minstens zo goed past
 TURN_IOU = 0.97  # draaideel (v0.19): het rondgedraaide model moet minstens zo goed op de silhouetten passen,
 TURN_IOU_SLACK = 0.01  # en hooguit zoveel minder goed dan de mesh zelf
+TURN_SIMPLER = 0.002  # v0.20: een profiel met minder trappen wint, tenzij het andere zoveel beter past
 
 
 class ScanError(ValueError):
@@ -1093,19 +1094,34 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         # model (uitvoerniveau 3)
         turned, turned_why = turning.detect(part_mesh, shapes, stereo=measured)
         turned_iou = float("nan")
-        if turned is not None:
-            tm = turning.surface_mesh(turned)
+        candidates: list[turning.Turned] = []
+        if turned is not None or frac < FREE_STEREO_WARN:
+            sil = turning.Silhouettes(views, cam.K, R, t_pf)
+            if turned is not None:  # de diameters op de silhouetten: daar ziet elke foto de buitenkant als rand
+                candidates = [turning.refine_on_silhouettes(turned, sil, log=log)]
+            else:  # v0.20: weinig textuur, dus geen betrouwbare cilinders: het profiel meteen op de silhouetten
+                candidates, sil_why = turning.from_silhouettes(part_mesh, sil, log=log)
+                turned_why = turned_why if candidates else sil_why
+        fitting = []
+        for cand in candidates:
+            tm = turning.surface_mesh(cand)
             t_ious = [v for v in freeform.view_iou(freeform.Mesh((tm.V - t_pf) @ R, tm.F), views, cam.K)
                       if np.isfinite(v)]
-            turned_iou = float(np.median(t_ious)) if t_ious else float("nan")
-            if not turned_iou >= max(TURN_IOU, float(np.median(ious)) - TURN_IOU_SLACK):
-                turned_why = (f"het rondgedraaide model past minder goed op de foto's (silhouet-IoU {turned_iou:.3f}, "
-                              f"de mesh {np.median(ious):.3f})")
-                turned = None
+            iou = float(np.median(t_ious)) if t_ious else float("nan")
+            log(f"draaideel ({cand.orientation()}, {len(cand.diameters)} trap{'pen' if len(cand.diameters) > 1 else ''}"
+                f"): silhouet-IoU {iou:.4f} (de mesh {np.median(ious):.4f})")
+            if iou >= max(TURN_IOU, float(np.median(ious)) - TURN_IOU_SLACK):
+                fitting.append((cand, iou))
+        if fitting:  # het eenvoudigste profiel dat (bijna) even goed past: een extra trap moet zijn plaats verdienen
+            best = max(iou for _, iou in fitting)
+            turned, turned_iou = min(((c, iou) for c, iou in fitting if iou >= best - TURN_SIMPLER),
+                                     key=lambda ci: (len(ci[0].diameters), -ci[1]))
+        if candidates and not np.isfinite(turned_iou):
+            turned = None
+            turned_why = (f"het rondgedraaide model past minder goed op de foto's (de mesh: silhouet-IoU "
+                          f"{np.median(ious):.3f})")
         if turned is None:
             log(f"geen draaideel: {turned_why}")
-        else:  # de diameters op de silhouetten: daar ziet elke foto de buitenkant van een rond onderdeel als rand
-            turned = turning.refine_on_silhouettes(turned, views, cam.K, R, t_pf, log=log)
         lo_r, hi_r = freeform.robust_extent(part_mesh)  # zonder losse uitschieters
         ext = hi_r - np.array([lo_r[0], lo_r[1], 0.0])
         info.update({"stereo_deel_oppervlak": round(frac, 3), "iou_mediaan": round(float(np.median(ious)), 4),
@@ -1222,8 +1238,10 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 f"(totale lengte {model.length:g} mm), {model.orientation()}"
                 + (f", {len(model.chamfers)} fa{'zen' if len(model.chamfers) > 1 else 'as'}" if model.chamfers else "")
                 + (f", boring Ø {model.bore:g}" if model.bore else ""))
-        log(f"draaideel: {text}; {100 * turned.explained:.0f}% van het gemeten oppervlak verklaard, "
-            f"silhouet-IoU {iou:.4f}")
+        how = (f"{100 * turned.explained:.0f}% van het gemeten oppervlak verklaard" if turned.source == "stereo"
+               else f"op de silhouetten gefit (weinig textuur; {100 * turned.explained:.0f}% van de omtrek binnen 1 px "
+                    f"van de rand)")
+        log(f"draaideel: {text}; {how}, silhouet-IoU {iou:.4f}")
         warnings.append("draaideel: het model is het profiel, rondgedraaid om de as. Wat niet rond is (een afgevlakte "
                         "kant, een dwarsgat, een spie-baan), zit er niet in; de mesh van de scan staat in scan.stl")
         if turned.unexplained:
@@ -1236,6 +1254,7 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 "grenzen_mm": [round(v, 4) for v in model.stations], "diameters_mm": [round(v, 4) for v in model.diameters],
                 "fazen": {str(i): [round(v, 4) for v in c] for i, c in model.chamfers.items()},
                 "boring_mm": round(model.bore, 4), "verklaard": round(turned.explained, 4), "silhouet_iou": round(iou, 4),
+                "bron": turned.source,
                 "vormen": turned.used, "niet_verklaard": turned.unexplained,
                 "profiel": [[round(t, 4), round(r, 4)] for t, r in model.profile()]}
         return data, tdims, new_files

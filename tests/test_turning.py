@@ -134,3 +134,134 @@ def test_a_turned_part_from_photos(tmp_path):
     volume = math.pi * (7 ** 2 * 25 + 15 ** 2 * 10 + 10 ** 2 * 40)
     assert ns["model"].val().Volume() == pytest.approx(volume, rel=1e-3)
     assert cq.importers.importStep(str(res / "model.step")).val().Volume() == pytest.approx(volume, rel=1e-3)
+
+
+# ----------------------------------------------------------------------------- zonder textuur (v0.20)
+
+UPRIGHT = turning.Turned(p=np.zeros(3), a=np.array([0.0, 0.0, 1.0]), stations=[0.0, 8.0, 30.0],
+                         diameters=[30.0, 16.0], chamfers={2: (2.0, 2.0)}, source="silhouetten")
+
+
+def silhouettes(model, elevations=(35.0, 55.0, 70.0), per_ring=10, dist=260.0, f=1400.0, size=(720, 560)):
+    """Foto's van een draaideel op de mat (z = 0, assenstelsel van het onderdeel = dat van de mat): per ring van
+    camera's rondom op een hoogte, het silhouet als masker. Elke trap is convex (een cilinder, met een faas aan het
+    uiteinde een cilinder met een kegel); zijn silhouet is de omhullende van zijn geprojecteerde randcirkels, en een
+    pixel hoort bij het onderdeel als zijn midden in een van die omhullenden ligt."""
+    from scipy.spatial import ConvexHull
+
+    from camtocad.calib import Pose, project
+    from camtocad.masks import ViewMasks
+    e1, e2 = primitives._basis(model.a)
+    th = np.linspace(0.0, 2 * np.pi, 720, endpoint=False)
+    ring = np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
+    pieces = []
+    for k, d in enumerate(model.diameters):
+        t0, t1, r = model.stations[k], model.stations[k + 1], d / 2
+        c0, c1 = model.chamfers.get(k, (0.0, 0.0))[0], model.chamfers.get(k + 1, (0.0, 0.0))[0]
+        rings = [(t0, r - c0), (t0 + c0, r), (t1 - c1, r), (t1, r - c1)]  # alleen fazen aan de uiteinden
+        pieces.append(np.concatenate([model.p + t * model.a + rr * ring for t, rr in rings]))
+    target = model.p + 0.5 * model.length * model.a
+    K = np.array([[f, 0.0, size[0] / 2], [0.0, f, size[1] / 2], [0.0, 0.0, 1.0]])
+    vv, uu = np.mgrid[0:size[1], 0:size[0]]
+    views = []
+    for n_ring, el in enumerate(np.radians(elevations)):
+        for k in range(per_ring):
+            az = 2 * np.pi * (k + 0.37 * n_ring) / per_ring
+            C = target + dist * np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+            z = (target - C) / np.linalg.norm(target - C)
+            x = np.cross(z, [0.0, 0.0, 1.0])
+            x /= np.linalg.norm(x)
+            R = np.stack([x, np.cross(z, x), z])
+            pose = Pose(f"r{n_ring}_{k}", R, -R @ C)
+            fg = np.zeros(size[::-1], bool)
+            for P in pieces:
+                uv, _ = project(P, pose, K)
+                poly = uv[ConvexHull(uv).vertices]
+                lo, hi = np.floor(poly.min(axis=0)).astype(int), np.ceil(poly.max(axis=0)).astype(int) + 1
+                box = (slice(lo[1], hi[1]), slice(lo[0], hi[0]))
+                Q = np.column_stack([uu[box].ravel(), vv[box].ravel()]).astype(float)
+                fg[box] |= turning._inside_convex(Q, poly).reshape(uu[box].shape)
+            views.append((pose, ViewMasks(fg=fg, bg=~fg, valid=np.ones_like(fg), edge_bg=~fg)))
+    return turning.Silhouettes(views, K, np.eye(3), np.zeros(3))
+
+
+@pytest.fixture(scope="module")
+def upright_photos():
+    return silhouettes(UPRIGHT)
+
+
+def test_stations_and_an_end_chamfer_on_the_silhouettes(upright_photos):
+    """Zonder stereo: de grenzen van een staand draaideel (de voet staat op de mat) en de faas bovenaan, vanuit een
+    begin dat er 0,6-0,7 mm naast ligt en geen faas heeft, op de omtrek in de foto's."""
+    start = turning.Turned(p=np.array([0.1, -0.1, 0.0]), a=np.array([0.0, 0.0, 1.0]), stations=[0.0, 8.7, 30.6],
+                           diameters=[30.2, 15.9], source="silhouetten")
+    model = turning.refine_stations(start, upright_photos, fixed_start=True)
+    model = turning.refine_on_silhouettes(model, upright_photos)
+    model = turning.refine_stations(model, upright_photos, window=1.0, fixed_start=True)
+    assert model.stations == pytest.approx([0.0, 8.0, 30.0], abs=0.1)
+    assert model.diameters == pytest.approx([30.0, 16.0], abs=0.05)
+    assert model.chamfers == {2: (2.0, 2.0)} and model.p == pytest.approx([0.0, 0.0, 0.0], abs=0.05)
+    assert all(model.from_plane)  # op de silhouetten (en op de mat) even precies als uit een vlak
+
+
+def test_the_simplest_profile():
+    """Buren met dezelfde diameter worden één trap; een trap met een diameter tussen die van zijn buren is (kort, of
+    desgevraagd altijd) opvulling van een binnenhoek en gaat op in de kleinste buur."""
+    def model(stations, diameters):
+        return turning.Turned(p=np.zeros(3), a=np.array([0.0, 0.0, 1.0]), stations=stations, diameters=diameters)
+
+    m = turning.simplify(model([0.0, 8.9, 16.5, 30.4], [30.0, 19.4, 16.0]))
+    assert m.stations == [0.0, 8.9, 16.5, 30.4]  # 7,6 mm: te lang voor opvulling
+    m = turning.simplify(model([0.0, 8.9, 16.5, 30.4], [30.0, 19.4, 16.0]), max_fill_mm=math.inf)
+    assert m.stations == [0.0, 8.9, 30.4] and m.diameters == [30.0, 16.0]
+    m = turning.simplify(model([0.0, 3.0, 20.0], [16.0, 30.0]))  # een smalle trap onder een brede: niets
+    assert m.diameters == [16.0, 30.0]
+    m = turning.simplify(model([0.0, 10.0, 12.0, 40.0], [14.0, 22.0, 30.0]))  # opvulling naast een smallere trap
+    assert m.stations == [0.0, 12.0, 40.0] and m.diameters == [14.0, 30.0]
+    m = turning.simplify(model([0.0, 10.0, 20.0], [20.0, 20.3]))
+    assert m.stations == [0.0, 20.0] and m.diameters == pytest.approx([20.15])
+
+
+def test_a_profile_from_the_silhouettes_alone(upright_photos):
+    """Van begin tot eind zonder stereo: de mesh is de omhullende van de silhouetten, die de binnenhoek boven de voet
+    opvult (een kegel tot 7 mm boven de voet). De kandidaten: liggend valt af (de mesh ligt niet om die as), staand
+    eerst het profiel zonder de opvulling: voet en pen met de faas."""
+    def hull(P):
+        radial = np.linalg.norm(P[..., :2], axis=-1)
+        pin = np.minimum(cylinder(P, (0, 0, 0), (0, 0, 1), 8.0, 0, 30), (36.0 - radial - P[..., 2]) / math.sqrt(2))
+        fill = np.minimum(cylinder(P, (0, 0, 0), (0, 0, 1), 15.0, 0, 15), (15.0 - radial) - (P[..., 2] - 8.0))
+        return np.maximum.reduce([cylinder(P, (0, 0, 0), (0, 0, 1), 15.0, 0, 8), pin, fill])
+
+    mesh = sdf_mesh(hull, (-18, -18, -3), (18, 18, 33))
+    candidates, _ = turning.from_silhouettes(mesh, upright_photos)
+    assert candidates and all(c.orientation() == "staand (as langs Z)" for c in candidates)
+    assert all(c.explained > 0.95 for c in candidates)  # de omtrek ligt op de rand in de foto's
+    first = candidates[0]
+    assert first.diameters == pytest.approx([30.0, 16.0], abs=0.05)
+    assert first.stations == pytest.approx([0.0, 8.0, 30.0], abs=0.1)
+    assert first.chamfers == {2: (2.0, 2.0)} and first.source == "silhouetten"
+
+
+@pytest.mark.slow
+@pytest.mark.stress
+def test_a_turned_part_without_texture_from_photos(tmp_path):
+    """Van begin tot eind zonder textuur (geen stereo): het staande draaideel (32 foto's) wordt een draaideel,
+    rechtstreeks op de silhouetten gefit. Elke maat binnen zijn U95; de diameters en de schouder gesnapt op de
+    ontwerpmaat. De faas bovenaan en de hoogte ruilen op de silhouetten tegen elkaar af (§3v): die binnen hun ruimere
+    U95, en wat gesnapt is, goed."""
+    from camtocad import stresstest
+    cfg = dict(stresstest.SCENARIOS["draai_glad_staand"], rings=((35.0, 12), (55.0, 10), (72.0, 6)), top_views=4)
+    summary = stresstest.run("draai_glad_staand", tmp_path / "run", cfg=cfg, log=lambda m: None)
+    assert summary["status"] == "OK", summary["log"][-3:]
+    res = tmp_path / "run" / "draai_glad_staand" / "resultaat"
+    report = json.loads((res / "report.json").read_text(encoding="utf-8"))
+    assert report["niveau"] == 3 and report["draaideel"]["bron"] == "silhouetten"
+    dims = {d["name"]: d for d in report["dimensions"]}
+    truth = {"diameter 1": 30.0, "diameter 2": 16.0, "lengte 1": 8.0, "lengte 2": 22.0, "totale lengte": 30.0,
+             "faas eind": 2.0}
+    assert set(dims) == set(truth), dims
+    for name, t in truth.items():
+        assert abs(dims[name]["measured"] - t) <= dims[name]["u95"], (name, dims[name])
+        assert not dims[name]["snapped"] or dims[name]["value"] == t, (name, dims[name])
+    for name in ("diameter 1", "diameter 2", "lengte 1"):
+        assert dims[name]["value"] == truth[name], (name, dims[name])
