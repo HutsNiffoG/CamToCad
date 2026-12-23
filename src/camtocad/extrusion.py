@@ -375,18 +375,7 @@ def _holes(model: Extruded, shapes: list[Shape], V: np.ndarray) -> list[Hole]:
             k = int(np.argmax(np.abs(a2)))
             if abs(a2[k]) > cos_t:  # langs een as van het profiel
                 a2 = np.sign(a2[k]) * np.eye(2)[k]
-            hits = []  # waar de lijn van de as de rand van het profiel snijdt
-            for i in range(len(poly)):
-                A, B = poly[i], poly[(i + 1) % len(poly)]
-                M = np.array([a2, A - B]).T
-                if abs(np.linalg.det(M)) < 1e-9:
-                    continue
-                s_, w = np.linalg.solve(M, A - p2)
-                if 0.0 <= w <= 1.0:
-                    hits.append(float(s_))
-            hits.sort()
-            wall = next(((hits[k], hits[k + 1]) for k in range(0, len(hits) - 1, 2) if hits[k] <= 0.0 <= hits[k + 1]),
-                        None)
+            wall = _wall(poly, p2, a2)  # waar de lijn van de as door het profiel gaat
             if wall is None or span < THROUGH * (wall[1] - wall[0]):
                 continue
             a3 = _unit(a2[0] * model.u + a2[1] * model.v)
@@ -478,6 +467,128 @@ def refine_holes(model: Extruded, sil, gate_px: float = 3.0, max_change: float =
     if log is not None and moved:
         log("extrusiedeel: gaten op de silhouetten: " + ", ".join(moved))
     return replace(model, holes=holes)
+
+
+def _wall(poly: np.ndarray, p2: np.ndarray, a2: np.ndarray) -> tuple[float, float] | None:
+    """Waar de lijn p2 + s · a2 door het profiel gaat, het stuk rond s = 0 (de wand): (s0, s1), of None."""
+    hits = []
+    for i in range(len(poly)):
+        A, B = poly[i], poly[(i + 1) % len(poly)]
+        M = np.array([a2, A - B]).T
+        if abs(np.linalg.det(M)) < 1e-9:
+            continue
+        s_, w = np.linalg.solve(M, A - p2)
+        if 0.0 <= w <= 1.0:
+            hits.append(float(s_))
+    hits = sorted({round(h, 9) for h in hits})  # een hoekpunt telt maar één keer
+    return next(((hits[k], hits[k + 1]) for k in range(0, len(hits) - 1, 2) if hits[k] <= 0.0 <= hits[k + 1]), None)
+
+
+MISSED_MIN_IOU = 0.5  # zo goed moet het voorspelde doorkijkje van een toegevoegd gat de mat in de foto's overlappen
+
+
+def add_missed_hole(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, sil,
+                    log=None) -> Extruded:
+    """Een gat dat de vrije vorm niet herkende (v0.22): zien de foto's door het model heen de mat (in minstens twee
+    foto's, `freeform.see_through_blobs`), dan zit daar een gat. Waar ongeveer: het punt het dichtst bij de kijkstralen
+    door het midden van die stukken. Het gat gaat door de dunste wand op die plek (langs een as van het profiel, of
+    langs de extrusie). De diameter en de plaats: eerst grof gezocht, zo dat het doorkijkje dat het gat voorspelt (de
+    doorsnede van zijn twee geprojecteerde randcirkels) die stukken mat zo goed mogelijk overlapt (IoU), dan op de
+    silhouetten gefit (`refine_holes`). Alleen als het doorkijkje dan genoeg overlapt (IoU 0,5)."""
+    from dataclasses import replace
+
+    import cv2
+
+    from .calib import project
+    from .freeform import see_through_blobs
+    from .primitives import _basis
+    blobs = see_through_blobs(Mesh((surface_mesh(model).V - t_pf) @ R, surface_mesh(model).F), views, K)
+    if len(blobs) < 2:
+        return model
+    A3, b3 = np.zeros((3, 3)), np.zeros(3)
+    for j, _, c in blobs:
+        pose = views[j][0]
+        ray = pose.R.T @ np.linalg.solve(K, [c[0], c[1], 1.0])
+        Pm = np.eye(3) - np.outer(ray, ray) / float(ray @ ray)
+        A3 += Pm
+        b3 += Pm @ pose.center
+    X = R @ np.linalg.lstsq(A3, b3, rcond=None)[0] + t_pf  # in het assenstelsel van het onderdeel
+    q = X - model.o
+    p2, T = np.array([q @ model.u, q @ model.v]), float(q @ model.d)
+    poly = np.array(model.vertices())
+    if not (0.0 < T < model.length) or not _inside(p2[None], poly, np.roll(poly, -1, axis=0))[0]:
+        return model
+    walls = []  # (dikte, as in 3D, s0, s1, de breedte van de wand loodrecht erop)
+    for k, e3 in ((0, model.u), (1, model.v)):
+        w = _wall(poly, p2, np.eye(2)[k])
+        other = _wall(poly, p2, np.eye(2)[1 - k])
+        if w and other:
+            walls.append((w[1] - w[0], e3, w[0], w[1], min(other[1] - other[0], model.length)))
+    walls.append((model.length, model.d, -T, model.length - T, min(w[0] for w in walls) if walls else 0.0))
+    thick, a, s0, s1, room = min(walls, key=lambda w: w[0])
+    if room < 2.0:
+        return model
+    perp = [e for e in (model.u, model.v, model.d) if abs(float(e @ a)) < 0.5]
+    a_m = R.T @ a
+    e1, e2 = _basis(a_m)
+    th = np.linspace(0.0, 2 * np.pi, 72, endpoint=False)
+    ring = np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
+    crops = []
+    for j, blob, _ in blobs:
+        ys, xs = np.nonzero(blob)
+        x0, y0 = max(int(xs.min()) - 60, 0), max(int(ys.min()) - 60, 0)
+        crops.append((views[j][0], x0, y0, blob[y0:int(ys.max()) + 61, x0:int(xs.max()) + 61]))
+
+    def score(off, r):
+        c = R.T @ (X + off[0] * perp[0] + off[1] * perp[1] - t_pf)
+        ious = []
+        for pose, x0, y0, b in crops:
+            masks = []
+            for sk in (s0, s1):
+                uv, z = project(c + sk * a_m + r * ring, pose, K)
+                if not np.all(z > 0):
+                    return 0.0
+                img = np.zeros(b.shape, np.uint8)
+                cv2.fillConvexPoly(img, np.round((uv - [x0, y0]) * 16).astype(np.int32), 1, cv2.LINE_8, 4)
+                masks.append(img.astype(bool))
+            lens = masks[0] & masks[1]
+            union = np.count_nonzero(lens | b)
+            ious.append(np.count_nonzero(lens & b) / union if union else 0.0)
+        return float(np.mean(ious))
+
+    best = (0.0, np.zeros(2), 1.5)
+    r_max = min(15.0, 0.5 * room - 0.5)
+    for r in np.arange(1.0, r_max + 1e-9, 0.5):  # grof: om de mm, de straal om de halve mm
+        for dx in np.arange(-4.0, 4.01, 1.0):
+            for dy in np.arange(-4.0, 4.01, 1.0):
+                sc = score((dx, dy), r)
+                if sc > best[0]:
+                    best = (sc, np.array([dx, dy]), r)
+    for step_o, step_r in ((0.25, 0.125), (0.05, 0.025)):  # fijner, rond het beste
+        _, off0, r0 = best
+        for r in r0 + step_r * np.arange(-4, 5):
+            for dx in off0[0] + step_o * np.arange(-4, 5):
+                for dy in off0[1] + step_o * np.arange(-4, 5):
+                    sc = score((dx, dy), r)
+                    if r > 0.5 and sc > best[0]:
+                        best = (sc, np.array([dx, dy]), r)
+    sc, off, r = best
+    if sc < MISSED_MIN_IOU:
+        if log is not None:
+            log(f"extrusiedeel: geen gat gevonden waar de foto's door het model heen kijken (beste IoU {sc:.2f})")
+        return model
+    name = f"gat (toegevoegd) {len(model.holes) + 1}"
+    hole = Hole(p=X + off[0] * perp[0] + off[1] * perp[1], a=a.copy(), t0=s0, t1=s1, diameter=2 * r, name=name)
+    fitted = refine_holes(replace(model, holes=[hole]), sil).holes[0]
+    if fitted.precise:
+        hole = fitted
+    if log is not None:
+        log(f"extrusiedeel: gat toegevoegd waar de foto's door het model heen kijken: Ø {hole.diameter:.3f} door een "
+            f"wand van {thick:.1f} mm (doorkijkje IoU {sc:.2f} in {len(blobs)} foto's"
+            + (", op de silhouetten gefit)" if hole.precise else ")"))
+    note = (f"gat {len(model.holes) + 1} herkende de vrije vorm niet: toegevoegd waar de foto's door het model heen "
+            "de mat zien")
+    return replace(model, holes=model.holes + [hole], notes=model.notes + [note])
 
 
 # ----------------------------------------------------------------------------- maten, model en script

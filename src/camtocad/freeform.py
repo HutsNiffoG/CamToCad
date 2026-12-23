@@ -427,25 +427,36 @@ def view_iou(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray) -> 
     return out
 
 
-def see_through(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
-                min_px: int = 60) -> tuple[int, np.ndarray | None]:
-    """Zien de foto's door de mesh heen de mat? Per foto de stukken zekere mat binnen het silhouet van de mesh (eerst
-    `erode_px` px gekrompen: langs de rand is dat afronding; dan minstens `min_px` px): een gat of uitsparing die het
-    model mist. Geeft het aantal foto's met zo'n stuk, en waar het ongeveer zit (mat-mm: het punt het dichtst bij de
-    kijkstralen door het midden van het grootste stuk per foto), of None."""
+def see_through_blobs(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
+                      min_px: int = 60) -> list[tuple[int, np.ndarray, np.ndarray]]:
+    """Waar de foto's door de mesh heen de mat zien: per foto het grootste stuk zekere mat binnen het silhouet van de
+    mesh, als het na `erode_px` px krimpen (langs de rand is dat afronding) nog minstens `min_px` px is. Een gat of
+    uitsparing die het model mist. Per foto (nummer, het stuk als masker, het midden in px)."""
     kernel = np.ones((2 * erode_px + 1, 2 * erode_px + 1), np.uint8)
-    rays = []
-    for pose, m in views:
+    out = []
+    for j, (pose, m) in enumerate(views):
         P = silhouette(mesh, pose, K, (m.fg.shape[1], m.fg.shape[0]))
         mat = m.edge_bg if m.edge_bg is not None else m.bg
-        res = cv2.erode((P & mat).astype(np.uint8), kernel)
-        n, _, stats, cents = cv2.connectedComponentsWithStats(res, connectivity=8)
+        raw = (P & mat).astype(np.uint8)
+        n, lab, stats, cents = cv2.connectedComponentsWithStats(cv2.erode(raw, kernel), connectivity=8)
         if n < 2:
             continue
         k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-        if stats[k, cv2.CC_STAT_AREA] >= min_px:
-            d = pose.R.T @ np.linalg.solve(K, [cents[k][0], cents[k][1], 1.0])
-            rays.append((pose.center, d / np.linalg.norm(d)))
+        if stats[k, cv2.CC_STAT_AREA] >= min_px:  # weer zo groot als het was (binnen de zekere mat)
+            blob = cv2.dilate((lab == k).astype(np.uint8), kernel).astype(bool) & raw.astype(bool)
+            out.append((j, blob, cents[k]))
+    return out
+
+
+def see_through(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
+                min_px: int = 60) -> tuple[int, np.ndarray | None]:
+    """Zien de foto's door de mesh heen de mat (`see_through_blobs`)? Geeft het aantal foto's, en waar het ongeveer zit
+    (mat-mm: het punt het dichtst bij de kijkstralen door het midden van het stuk in elke foto), of None."""
+    rays = []
+    for j, _, c in see_through_blobs(mesh, views, K, erode_px, min_px):
+        pose = views[j][0]
+        d = pose.R.T @ np.linalg.solve(K, [c[0], c[1], 1.0])
+        rays.append((pose.center, d / np.linalg.norm(d)))
     if len(rays) < 2:
         return len(rays), None
     A, b = np.zeros((3, 3)), np.zeros(3)

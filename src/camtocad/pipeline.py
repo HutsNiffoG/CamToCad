@@ -1132,6 +1132,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             if ext_model is not None:
                 sil = sil or turning.Silhouettes(views, cam.K, R, t_pf)
                 ext_model = extrusion.refine_holes(ext_model, sil, log=log)
+                # v0.22: zien de foto's door het model heen de mat, dan daar het gat dat de vrije vorm miste
+                ext_model = extrusion.add_missed_hole(ext_model, views, cam.K, R, t_pf, sil, log=log)
                 em = extrusion.surface_mesh(ext_model)
                 e_ious = [v for v in freeform.view_iou(freeform.Mesh((em.V - t_pf) @ R, em.F), views, cam.K)
                           if np.isfinite(v)]

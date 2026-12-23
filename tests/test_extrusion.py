@@ -84,6 +84,44 @@ def test_the_profile_from_lines():
     assert np.allclose(P, [(0, 0), (30, 0), (30, 15), (25, 20), (0, 20)], atol=1e-9)
 
 
+
+def test_a_missed_hole_is_added():
+    """v0.22: de L-beugel met ook een gat Ø 10 door de flens (as langs X op y 20, z 26), dat de vrije vorm niet
+    herkende. In de foto's (exacte maskers van de echte beugel) is door het model zonder dat gat heen de mat te zien;
+    daar komt het gat, met de diameter en de plaats op de silhouetten."""
+    cq = pytest.importorskip("cadquery")
+    from camtocad import freeform, turning
+    from camtocad.calib import Pose
+    from camtocad.masks import ViewMasks
+    from camtocad.render import look_at, tessellate
+    flange_hole = cq.Workplane("YZ").center(20, 26).circle(5).extrude(6)
+    true = (cq.Workplane("XY").box(60, 40, 6, centered=False).union(cq.Workplane("XY").box(6, 40, 40, centered=False))
+            .cut(cq.Workplane("XY").center(40, 20).circle(4).extrude(6)).cut(flange_hole))
+    V, F = tessellate(true, 0.01, 0.05)
+    mesh = freeform.Mesh(V, F)
+    K = np.array([[900.0, 0.0, 400.0], [0.0, 900.0, 300.0], [0.0, 0.0, 1.0]])
+    views = []
+    for el in (25.0, 40.0):
+        for az in np.arange(0.0, 360.0, 20.0):
+            e, a = math.radians(el), math.radians(az)
+            c = np.array([30, 20, 15]) + 250 * np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+            R, t = look_at(c, (30, 20, 15))
+            fg = freeform.silhouette(mesh, Pose(f"{el:.0f}_{az:.0f}", R, t), K, (800, 600))
+            views.append((Pose(f"{el:.0f}_{az:.0f}", R, t), ViewMasks(fg=fg, bg=~fg, valid=np.ones_like(fg), edge_bg=~fg)))
+    lines = [(270.0, 0.0), (0.0, 60.0), (90.0, 6.0), (0.0, 6.0), (90.0, 40.0), (180.0, 0.0)]
+    model = extrusion.Extruded(o=np.zeros(3), u=np.array([1.0, 0, 0]), v=np.array([0, 0, 1.0]), d=np.array([0, 1.0, 0]),
+                               length=40.0, lines=lines, edges=[0, 1, 2, 3, 4, 5],
+                               holes=[extrusion.Hole(p=np.array([40.0, 20, 0]), a=np.array([0, 0, 1.0]), t0=0.0,
+                                                     t1=6.0, diameter=8.0, name="boring 1")])
+    sil = turning.Silhouettes(views, K, np.eye(3), np.zeros(3))
+    out = extrusion.add_missed_hole(model, views, K, np.eye(3), np.zeros(3), sil)
+    assert len(out.holes) == 2 and out.notes
+    hole = out.holes[1]
+    assert abs(hole.a @ [1, 0, 0]) == pytest.approx(1.0) and hole.t1 - hole.t0 == pytest.approx(6.0, abs=0.01)
+    assert hole.diameter == pytest.approx(10.0, abs=0.15) and hole.precise
+    assert hole.p[1:] == pytest.approx([20.0, 26.0], abs=0.2)
+    assert extrusion.add_missed_hole(out, views, K, np.eye(3), np.zeros(3), sil).holes == out.holes  # niets meer
+
 @pytest.mark.slow
 @pytest.mark.stress
 def test_an_extruded_part_from_photos(tmp_path):
