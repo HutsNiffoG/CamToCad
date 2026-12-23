@@ -161,8 +161,12 @@ def _extrusion_svg(ext: dict, width: int = 480, height: int = 300) -> str:
     def xy(p) -> tuple[float, float]:
         return x0 + scale * p[0], y0 - scale * p[1]
 
-    poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in map(xy, pts))
+    poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in map(xy, np.array(ext.get("rand") or ext["profiel"], float)))
     labels, done = [], set()
+    for f in ext.get("afrondingen", []):  # bij de (scherpe) hoek die de boog afrondt
+        x, y = xy(pts[f["hoek"]])
+        labels.append(f'<text x="{x:.1f}" y="{y + 4:.1f}" text-anchor="middle" class="muted">'
+                      f'{html.escape(f["naam"])} = {f["straal_mm"]:g}</text>')
     for i, k in enumerate(ext["zijden"]):
         name = ext["namen"][k]
         if not name or k in done:

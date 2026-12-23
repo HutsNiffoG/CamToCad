@@ -85,29 +85,37 @@ def test_the_profile_from_lines():
 
 
 
+def exact_views(solid, target=(30, 20, 15), elevations=(25.0, 40.0), step=20.0):
+    """Foto's met exacte maskers (het silhouet van het solid) rondom, op twee hoogtes; de mat op z = 0 en het
+    assenstelsel van het onderdeel = dat van de mat."""
+    from camtocad import freeform
+    from camtocad.calib import Pose
+    from camtocad.masks import ViewMasks
+    from camtocad.render import look_at, tessellate
+    V, F = tessellate(solid, 0.01, 0.05)
+    mesh = freeform.Mesh(V, F)
+    K = np.array([[900.0, 0.0, 400.0], [0.0, 900.0, 300.0], [0.0, 0.0, 1.0]])
+    views = []
+    for el in elevations:
+        for az in np.arange(0.0, 360.0, step):
+            e, a = math.radians(el), math.radians(az)
+            c = np.array(target) + 250 * np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+            R, t = look_at(c, target)
+            fg = freeform.silhouette(mesh, Pose(f"{el:.0f}_{az:.0f}", R, t), K, (800, 600))
+            views.append((Pose(f"{el:.0f}_{az:.0f}", R, t), ViewMasks(fg=fg, bg=~fg, valid=np.ones_like(fg), edge_bg=~fg)))
+    return views, K
+
+
 def test_a_missed_hole_is_added():
     """v0.22: de L-beugel met ook een gat Ø 10 door de flens (as langs X op y 20, z 26), dat de vrije vorm niet
     herkende. In de foto's (exacte maskers van de echte beugel) is door het model zonder dat gat heen de mat te zien;
     daar komt het gat, met de diameter en de plaats op de silhouetten."""
     cq = pytest.importorskip("cadquery")
-    from camtocad import freeform, turning
-    from camtocad.calib import Pose
-    from camtocad.masks import ViewMasks
-    from camtocad.render import look_at, tessellate
+    from camtocad import turning
     flange_hole = cq.Workplane("YZ").center(20, 26).circle(5).extrude(6)
     true = (cq.Workplane("XY").box(60, 40, 6, centered=False).union(cq.Workplane("XY").box(6, 40, 40, centered=False))
             .cut(cq.Workplane("XY").center(40, 20).circle(4).extrude(6)).cut(flange_hole))
-    V, F = tessellate(true, 0.01, 0.05)
-    mesh = freeform.Mesh(V, F)
-    K = np.array([[900.0, 0.0, 400.0], [0.0, 900.0, 300.0], [0.0, 0.0, 1.0]])
-    views = []
-    for el in (25.0, 40.0):
-        for az in np.arange(0.0, 360.0, 20.0):
-            e, a = math.radians(el), math.radians(az)
-            c = np.array([30, 20, 15]) + 250 * np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
-            R, t = look_at(c, (30, 20, 15))
-            fg = freeform.silhouette(mesh, Pose(f"{el:.0f}_{az:.0f}", R, t), K, (800, 600))
-            views.append((Pose(f"{el:.0f}_{az:.0f}", R, t), ViewMasks(fg=fg, bg=~fg, valid=np.ones_like(fg), edge_bg=~fg)))
+    views, K = exact_views(true)
     lines = [(270.0, 0.0), (0.0, 60.0), (90.0, 6.0), (0.0, 6.0), (90.0, 40.0), (180.0, 0.0)]
     model = extrusion.Extruded(o=np.zeros(3), u=np.array([1.0, 0, 0]), v=np.array([0, 0, 1.0]), d=np.array([0, 1.0, 0]),
                                length=40.0, lines=lines, edges=[0, 1, 2, 3, 4, 5],
@@ -121,6 +129,61 @@ def test_a_missed_hole_is_added():
     assert hole.diameter == pytest.approx(10.0, abs=0.15) and hole.precise
     assert hole.p[1:] == pytest.approx([20.0, 26.0], abs=0.2)
     assert extrusion.add_missed_hole(out, views, K, np.eye(3), np.zeros(3), sil).holes == out.holes  # niets meer
+
+
+def bent_sheet(P):
+    """Gebogen plaat (v0.23): 3 mm dik en 30 breed (langs Y), liggend been tot x = 40, staand been tot z = 30 aan de
+    linkerkant, de bocht om (6, 6) met binnenstraal 3 en buitenstraal 6."""
+    rho = np.hypot(P[..., 0] - 6.0, P[..., 2] - 6.0)
+    # de bocht loopt een halve mm door in de rechte stukken (anders blijft er op de naad een wand binnenin staan)
+    bend = np.minimum.reduce([6.0 - rho, rho - 3.0, 6.5 - P[..., 0], 6.5 - P[..., 2], P[..., 1], 30.0 - P[..., 1]])
+    return np.maximum.reduce([box(P, (6, 0, 0), (40, 30, 3)), box(P, (0, 0, 6), (3, 30, 30)), bend])
+
+
+def test_a_bent_sheet():
+    """Een L van gebogen plaat: het scherpe profiel uit de vlakken, met de binnenbocht (hol, R 3) en de buitenbocht
+    (bol, R 6) als afrondingen van de twee hoeken; de cel van de scherpe buitenhoek hoort bij het profiel, ook al ligt
+    hij grotendeels buiten de plaat. Het solid en het script hebben het volume van de echte plaat."""
+    pytest.importorskip("cadquery")
+    _, _, model, why = detect(bent_sheet, (-3, -3, -3), (43, 33, 33))
+    assert model is not None, why
+    P = np.array(model.vertices())
+    assert sorted(map(tuple, np.round(P, 0))) == sorted([(0, 0), (40, 0), (40, 3), (3, 3), (3, 30), (0, 30)])
+    radii = {tuple(np.round(P[i], 0)): r for i, r in model.radii.items()}
+    assert radii.keys() == {(0.0, 0.0), (3.0, 3.0)}, model.radii
+    assert radii[(0.0, 0.0)] == pytest.approx(6.0, abs=0.35) and radii[(3.0, 3.0)] == pytest.approx(3.0, abs=0.35)
+    assert model.explained > 0.95
+    snapped, snaps = extrusion.measure(model, h=0.5)
+    snapped.radii = {i: round(r) for i, r in snapped.radii.items()}
+    truth = 30 * (34 * 3 + 24 * 3 + math.pi / 4 * (36 - 9))
+    assert extrusion.build(snapped).val().Volume() == pytest.approx(truth, rel=2e-3)
+    text = extrusion.script(snapped, snaps)
+    ns: dict = {}
+    exec(compile(text, "model.py", "exec"), ns)  # noqa: S102
+    assert ns["model"].val().Volume() == pytest.approx(extrusion.build(snapped).val().Volume(), rel=1e-6)
+    assert "stralen = {" in text and "R1 = " in text
+
+
+def test_the_bend_outside_from_the_photos():
+    """De buitenbocht van gebogen plaat zien de stereo en de vormherkenning vaak niet (hij kijkt naar de mat). Om het
+    midden van de binnenbocht komt hij erbij als de foto's hem zien (exacte maskers van de plaat); bij een gefreesde L
+    met alleen een afgeronde binnenhoek blijft de buitenhoek scherp."""
+    cq = pytest.importorskip("cadquery")
+    from camtocad import stresstest
+    sheet = stresstest.sheet_bracket().translate((20, 15, 0))
+    views, K = exact_views(sheet, target=(20, 15, 10))
+    lines = [(270.0, 0.0), (0.0, 40.0), (90.0, 3.0), (180.0, -3.0), (90.0, 30.0), (180.0, 0.0)]
+    edges = [0, 1, 2, 3, 4, 5]
+    model = extrusion.Extruded(o=np.zeros(3), u=np.array([1.0, 0, 0]), v=np.array([0, 0, 1.0]), d=np.array([0, 1.0, 0]),
+                               length=30.0, lines=lines, edges=edges, radii={3: 3.0})
+    out = extrusion.add_bend_radii(model, views, K, np.eye(3), np.zeros(3))
+    assert out.radii.keys() == {0, 3} and out.radii[0] == pytest.approx(6.0, abs=0.01) and out.notes
+    plane = cq.Plane(origin=(0, 0, 0), xDir=(1, 0, 0), normal=(0, -1, 0))
+    milled = (cq.Workplane(plane).moveTo(0, 0).lineTo(40, 0).lineTo(40, 3).lineTo(6, 3)
+              .threePointArc((6 - 3 / 2 ** 0.5, 6 - 3 / 2 ** 0.5), (3, 6)).lineTo(3, 30).lineTo(0, 30).close()
+              .extrude(-30))
+    views, K = exact_views(milled, target=(20, 15, 10))
+    assert extrusion.add_bend_radii(model, views, K, np.eye(3), np.zeros(3)).radii == {3: 3.0}
 
 @pytest.mark.slow
 @pytest.mark.stress

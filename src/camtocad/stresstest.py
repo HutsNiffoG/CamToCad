@@ -164,6 +164,18 @@ def stapler():
     return base.union(arm)
 
 
+def sheet_bracket():
+    """Gebogen plaatbeugel (v0.23): plaat 3 mm dik, 30 breed, een liggend been tot 40 mm en een staand been tot 30 mm
+    hoog, de bocht met binnenstraal 3 en buitenstraal 6 (beide om (6, 6)), gat Ø 6 in het liggende been op x = 25."""
+    import cadquery as cq
+    plane = cq.Plane(origin=(0, 0, 0), xDir=(1, 0, 0), normal=(0, -1, 0))  # lokaal: x = X, y = Z
+    profile = (cq.Workplane(plane).moveTo(6, 0).lineTo(40, 0).lineTo(40, 3).lineTo(6, 3)
+               .threePointArc((6 - 3 / 2 ** 0.5, 6 - 3 / 2 ** 0.5), (3, 6)).lineTo(3, 30).lineTo(0, 30).lineTo(0, 6)
+               .threePointArc((6 - 6 / 2 ** 0.5, 6 - 6 / 2 ** 0.5), (6, 0)).close())
+    body = profile.extrude(-30)  # tegen de normaal in: van y = 0 tot 30
+    return body.cut(cq.Workplane("XY").center(25, 15).circle(3).extrude(3)).translate((-20, -15, 0))
+
+
 def bracket_3d():
     """L-beugel: plaat 60 x 40 x 6 met gat Ø8, opstaande flens 6 x 40 x 40 met gat Ø10 (as langs X op z = 26)."""
     import cadquery as cq
@@ -215,6 +227,11 @@ OBJECTS = {
     "draai_staand": (upright_turned, dict(_free(30.0, 30.0, 30.0, {"Ø": [16.0, 30.0], "afstand": [8.0, 30.0]}),
                                           draai={"diameter": [16.0, 30.0], "lengte": [8.0, 22.0], "faas": [2.0]},
                                           **{"totale lengte": 30.0})),
+    "plaatbeugel": (sheet_bracket, dict(_free(40.0, 30.0, 30.0, {"R": [3.0, 6.0], "Ø": [6.0], "dikte": [3.0],
+                                                                   "afstand": [30.0, 40.0]}),
+                                         extr={"x": [3.0, 37.0, 40.0], "z": [3.0, 30.0], "lengte": [30.0],
+                                               "R": [3.0, 6.0], "gat Ø": [6.0], "gat x": [15.0, 25.0],
+                                               "gat y": [15.0]})),
     "nietmachine": (stapler, _free(130.0, 36.0, 44.07, {"R": [8.0], "afstand": [10.0, 30.0, 36.0, 125.0, 130.0],
                                                          "dikte": [10.0], "opening": [8.0]})),
     "beugel3d": (bracket_3d, dict(_free(60.0, 40.0, 40.0, {"Ø": [8.0, 10.0], "dikte": [6.0], "afstand": [40.0, 60.0]}),
@@ -312,6 +329,7 @@ SCENARIOS = {
     # niet plat (v0.17): de vorm als mesh. Met textuur (vlekken van ~2 mm) ziet de stereo het oppervlak; de koepel
     # zonder textuur toont de grens van alleen silhouetten (de ronde bovenkant komt te hoog uit)
     "vrij_beugel": dict(BASE, object="beugel3d", vorm="vrij", texture=(0.35, 2.0)),
+    "vrij_plaatbeugel": dict(BASE, object="plaatbeugel", vorm="vrij", texture=(0.35, 2.0)),  # v0.23: gebogen plaat
     "vrij_nietmachine": dict(BASE, object="nietmachine", vorm="vrij", texture=(0.35, 2.0)),
     "vrij_as": dict(BASE, object="as_liggend", vorm="vrij", texture=(0.35, 2.0)),
     "vrij_koepel": dict(BASE, object="koepel", vorm="vrij"),

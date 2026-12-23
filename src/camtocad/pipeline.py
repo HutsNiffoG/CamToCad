@@ -1132,6 +1132,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             if ext_model is not None:
                 sil = sil or turning.Silhouettes(views, cam.K, R, t_pf)
                 ext_model = extrusion.refine_holes(ext_model, sil, log=log)
+                # v0.23: de buitenbocht van gebogen plaat (om het midden van de binnenbocht), als de foto's hem zien
+                ext_model = extrusion.add_bend_radii(ext_model, views, cam.K, R, t_pf, log=log)
                 # v0.22: zien de foto's door het model heen de mat, dan daar het gat dat de vrije vorm miste
                 ext_model = extrusion.add_missed_hole(ext_model, views, cam.K, R, t_pf, sil, log=log)
                 em = extrusion.surface_mesh(ext_model)
@@ -1335,6 +1337,9 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 "u": r(model.u), "v": r(model.v), "as": r(model.d), "lengte_mm": round(model.length, 4),
                 "lijnen": [[round(a, 4), round(c, 4)] for a, c in model.lines], "zijden": list(model.edges),
                 "namen": extrusion.line_names(model), "profiel": [r(p) for p in model.vertices()],
+                "rand": [r(p) for p in extrusion.outline(model)],
+                "afrondingen": [{"hoek": i, "straal_mm": round(rad, 4), "naam": f"R {k + 1}"}
+                                for k, (i, rad) in enumerate(sorted(model.radii.items()))],
                 "gaten": [{"diameter_mm": round(h.diameter, 4), "punt_mm": r(h.p), "richting": r(h.a),
                            "van_mm": round(h.t0, 4), "tot_mm": round(h.t1, 4), "op_silhouetten": h.precise}
                           for h in model.holes],

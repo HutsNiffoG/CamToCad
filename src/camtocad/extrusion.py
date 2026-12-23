@@ -28,7 +28,7 @@ from .freeform import Mesh
 from .primitives import Shape, _unit, vertex_areas
 
 # de namen van de maten van een extrusiedeel (voor de stresstest; de plaats van een gat, 'gat 1 x', heet zoals in route A)
-NAME_RE = re.compile(r"^([xyzuv] \d+|schuin \d+( hoek)?|lengte|gat \d+ Ø)$")
+NAME_RE = re.compile(r"^([xyzuv] \d+|schuin \d+( hoek)?|lengte|gat \d+ Ø|R \d+)$")
 PARALLEL_DEG = 3.0  # een vlak langs de as: zijn normaal binnen zoveel graden loodrecht op de as; een eindvlak: evenwijdig
 CAP_MM = 1.5  # zo dicht bij het uiterste van de mesh langs de as moet een eindvlak liggen
 SAME_LINE_MM = 0.5  # vlakken met dezelfde richting en zo dicht bij elkaar liggen op één lijn van het profiel
@@ -37,6 +37,7 @@ MIN_CELL_MM2 = 0.5
 EXPLAIN_MM = 0.5
 MIN_EXPLAINED = 0.9
 THROUGH = 0.5  # een gat is doorgaand als de boring minstens zo'n deel van de wand beslaat
+FILLET_MM = 0.75  # het midden van een afronding ligt binnen zoveel van de straal van beide lijnen die hij raakt
 
 
 @dataclass
@@ -68,6 +69,7 @@ class Extruded:
     lines: list[tuple[float, float]]
     edges: list[int]
     holes: list[Hole] = field(default_factory=list)
+    radii: dict[int, float] = field(default_factory=dict)  # per hoekpunt de straal van zijn afronding (v0.23)
     from_plane: list[bool] = field(default_factory=list)
     cap_from_plane: tuple[bool, bool] = (True, True)
     explained: float = 0.0
@@ -101,6 +103,62 @@ def profiel_uit_lijnen(lijnen, zijden):
         det = a1 * b2 - a2 * b1
         punten.append(((c1 * b2 - c2 * b1) / det, (a1 * c2 - a2 * c1) / det))
     return punten
+
+
+def profiel_met_afrondingen(punten, stralen):
+    """De rand van het profiel met afgeronde hoeken: bij hoekpunt i met straal stralen[i] een boog die de zijden aan
+    beide kanten raakt (een bolle hoek wordt afgerond, een holle opgevuld). Geeft het beginpunt en de stukken daarna,
+    tegen de klok in: ("lijn", eindpunt) of ("boog", een punt halverwege, eindpunt)."""
+    n = len(punten)
+
+    def hoek(i):
+        r = stralen.get(i, 0.0)
+        if r <= 0:
+            return None
+        (ax, ay), (px, py), (bx, by) = punten[i - 1], punten[i], punten[(i + 1) % n]
+        li, lo = math.hypot(px - ax, py - ay), math.hypot(bx - px, by - py)
+        dix, diy, dox, doy = (px - ax) / li, (py - ay) / li, (bx - px) / lo, (by - py) / lo
+        draai = math.atan2(dix * doy - diy * dox, dix * dox + diy * doy)  # naar links (een bolle hoek): positief
+        t = r * math.tan(abs(draai) / 2)
+        t1, t2 = (px - dix * t, py - diy * t), (px + dox * t, py + doy * t)
+        s = 1.0 if draai > 0 else -1.0
+        cx, cy = t1[0] - diy * r * s, t1[1] + dix * r * s  # het midden: links of rechts van de inkomende zijde
+        d = math.hypot(px - cx, py - cy)
+        return t1, (cx + (px - cx) * r / d, cy + (py - cy) * r / d), t2
+
+    hoeken = [hoek(i) for i in range(n)]
+    start = hoeken[0][2] if hoeken[0] else tuple(punten[0])
+    stukken = []
+    for i in [*range(1, n), 0]:
+        if hoeken[i]:
+            stukken += [("lijn", hoeken[i][0]), ("boog", hoeken[i][1], hoeken[i][2])]
+        else:
+            stukken.append(("lijn", tuple(punten[i])))
+    return start, stukken
+
+
+def _arc(a, m, b, n: int) -> list[tuple[float, float]]:
+    """n punten op de boog door a, m en b (zonder a)."""
+    (ax, ay), (mx, my), (bx, by) = a, m, b
+    d = 2 * (ax * (my - by) + mx * (by - ay) + bx * (ay - my))
+    ux = ((ax * ax + ay * ay) * (my - by) + (mx * mx + my * my) * (by - ay) + (bx * bx + by * by) * (ay - my)) / d
+    uy = ((ax * ax + ay * ay) * (bx - mx) + (mx * mx + my * my) * (ax - bx) + (bx * bx + by * by) * (mx - ax)) / d
+    r = math.hypot(ax - ux, ay - uy)
+    t0, tm, t1 = (math.atan2(y - uy, x - ux) for x, y in (a, m, b))
+    left = (tm - t0) % (2 * math.pi) < (t1 - t0) % (2 * math.pi)
+    span = (t1 - t0) % (2 * math.pi) if left else -((t0 - t1) % (2 * math.pi))
+    return [(ux + r * math.cos(t0 + span * k / n), uy + r * math.sin(t0 + span * k / n)) for k in range(1, n + 1)]
+
+
+def outline(model: Extruded, n_arc: int = 12) -> np.ndarray:
+    """De rand van het profiel als veelhoek (u, v vanaf o), met de bogen in stukjes."""
+    start, stukken = profiel_met_afrondingen(model.vertices(), model.radii)
+    pts, cur = [start], start
+    for st in stukken:
+        pts += [st[1]] if st[0] == "lijn" else _arc(cur, st[1], st[2], n_arc)
+        cur = pts[-1]
+    P = np.array(pts[:-1], float)  # de laatste is weer het begin
+    return P
 
 
 # ----------------------------------------------------------------------------- herkennen
@@ -278,6 +336,19 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
                 break
         else:
             lines.append([n2, c, s.area, [s.name]])
+    # afrondingen langs de as (v0.23): een (deel)cilinder met de as langs d die twee lijnen raakt. Het midden van een
+    # bolle ligt in het materiaal, op de straal van beide lijnen; van een holle erbuiten
+    fillets = []  # (het scherpe hoekpunt Q, het midden, de straal, bol, naam)
+    for s in shapes:
+        if s.kind != "cilinder" or not s.reliable or s.coverage_deg >= 270.0 or abs(float(s.a @ d)) < cos_t:
+            continue
+        c2 = np.array([float(s.p @ u), float(s.p @ v)])
+        bol = not s.hole
+        near = [ln for ln in lines if abs((ln[1] - ln[0] @ c2 if bol else ln[0] @ c2 - ln[1]) - s.r) < FILLET_MM]
+        corners = [np.linalg.solve(np.array([a_[0], b_[0]]), [a_[1], b_[1]])
+                   for i_, a_ in enumerate(near) for b_ in near[i_ + 1:] if abs(a_[0][0] * b_[0][1] - a_[0][1] * b_[0][0]) > 0.1]
+        if corners:
+            fillets.append((min(corners, key=lambda Q: np.linalg.norm(Q - c2)), c2, float(s.r), bol, s.name))
     U, Vv = V @ u, V @ v
     lo = np.array([np.percentile(U, 0.1) - 1.0, np.percentile(Vv, 0.1) - 1.0])
     hi = np.array([np.percentile(U, 99.9) + 1.0, np.percentile(Vv, 99.9) + 1.0])
@@ -299,16 +370,21 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
         owner += [k] * 4
     Q, owner = np.array(Q), np.array(owner)
     votes = np.mean([_inside(Q, A, B) for A, B in slices], axis=0)
-    inside = [k for k in range(len(cells)) if np.mean(votes[owner == k]) > 0.5]
+    # de hoek die een bolle afronding wegneemt, hoort bij het scherpe profiel (bij plaatwerk is de buitenbocht ruimer dan
+    # de plaat dik is: de cel van de scherpe hoek ligt dan grotendeels buiten het onderdeel)
+    forced = [Q + 0.05 * _unit(c2 - Q) for Q, c2, _, bol, _ in fillets if bol]
+    inside = [k for k in range(len(cells)) if np.mean(votes[owner == k]) > 0.5
+              or any(_inside(f[None], cells[k], np.roll(cells[k], -1, axis=0))[0] for f in forced)]
     if not inside:
         return None, "het profiel is leeg"
+    inside = _bridge(cells, inside, {k: float(np.mean(votes[owner == k])) for k in range(len(cells))})
     poly = _union([cells[k] for k in inside])
     if poly is None or len(poly) < 3:
         return None, "het profiel is niet één stuk zonder gat"
     # een zijde zonder vlak ligt op de rand van het vak (1 mm buiten de mesh): terug naar de rand van de mesh
     for edge, inward in ((lo, 1.0), (hi, -1.0)):
         for ax in (0, 1):
-            on = np.abs(poly[:, ax] - edge[ax]) < 1e-6
+            on = np.abs(poly[:, ax] - edge[ax]) < 1e-4  # (_union rondt af op 1e-5)
             poly[on, ax] = edge[ax] + inward * 1.0
     # de oorsprong: de onderste en de linkse rand van het profiel, op het begin-eindvlak
     origin2 = poly.min(axis=0)
@@ -331,6 +407,15 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
     used = [n for ln in lines for n in ln[3]] + [ends[k][1].name for k in ends]
     model = Extruded(o=o, u=u, v=v, d=d, length=t1 - t0, lines=line_list, edges=edges, from_plane=precise,
                      cap_from_plane=cap_precise, used=used)
+    verts = np.array(model.vertices())
+    for Q, _, r, bol, name in fillets:
+        i = int(np.argmin(np.linalg.norm(verts - (Q - origin2), axis=1)))
+        a_, b_ = verts[i] - verts[i - 1], verts[(i + 1) % len(verts)] - verts[i]
+        left = a_[0] * b_[1] - a_[1] * b_[0] > 0
+        if np.linalg.norm(verts[i] - (Q - origin2)) < 0.05 and left == bol and r > model.radii.get(i, 0.0):
+            model.radii[i] = r
+            model.used.append(name)
+    model.radii = _fitting_radii(verts, model.radii)
     model.holes = _holes(model, shapes, V)
     model.used += [h.name for h in model.holes]
     model.explained, on = _explained(model, V, W, measured)
@@ -338,6 +423,57 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
         if s.reliable and s.name not in model.used and s.area > 30.0 and np.average(on[s.idx], weights=W[s.idx]) < 0.5:
             model.unexplained.append(s.name)
     return model, ""
+
+
+def _bridge(cells: list[np.ndarray], inside: list[int], vote: dict[int, float]) -> list[int]:
+    """Valt het profiel uiteen in stukken die elkaar hooguit in een hoekpunt raken, dan de cel erbij die ze verbindt (een
+    buurcel van twee stukken, de meest gevulde): bij een ruim afgeronde buitenhoek (de buitenbocht van plaatwerk) ligt
+    de cel van de scherpe hoek grotendeels buiten het onderdeel."""
+    def key(P):
+        return (round(float(P[0]), 5), round(float(P[1]), 5))
+
+    edges = [{frozenset((key(c[i]), key(c[(i + 1) % len(c)]))) for i in range(len(c))} for c in cells]
+    inside = list(inside)
+    for _ in range(4):
+        comp = {k: k for k in inside}  # stukken: cellen met een gedeelde zijde
+
+        def root(k, comp=comp):
+            while comp[k] != k:
+                k = comp[k]
+            return k
+
+        for i in inside:
+            for j in inside:
+                if i < j and edges[i] & edges[j]:
+                    comp[root(i)] = root(j)
+        if len({root(k) for k in inside}) <= 1:
+            break
+        options = [k for k in range(len(cells)) if k not in comp and vote[k] > 0.1
+                   and len({root(i) for i in inside if edges[i] & edges[k]}) >= 2]
+        if not options:
+            break
+        inside.append(max(options, key=lambda k: vote[k]))
+    return inside
+
+
+def _fitting_radii(verts: np.ndarray, radii: dict[int, float]) -> dict[int, float]:
+    """Alleen afrondingen die op hun zijden passen: langs elke zijde de raaklengtes van de twee hoeken samen niet
+    langer dan de zijde (anders de kleinste weg)."""
+    radii = dict(radii)
+    n = len(verts)
+
+    def tangent(i):
+        a, b = verts[i] - verts[i - 1], verts[(i + 1) % n] - verts[i]
+        turn = math.atan2(a[0] * b[1] - a[1] * b[0], float(a @ b))
+        return radii.get(i, 0.0) * math.tan(abs(turn) / 2)
+
+    for i in range(n):
+        j = (i + 1) % n
+        while radii.get(i) and radii.get(j) is not None and tangent(i) + tangent(j) > np.linalg.norm(verts[j] - verts[i]):
+            radii.pop(i if radii[i] <= radii[j] else j)
+        if radii.get(i) and tangent(i) > np.linalg.norm(verts[j] - verts[i]):
+            radii.pop(i)
+    return radii
 
 
 def _cap_from_mesh(mesh: Mesh, d: np.ndarray, t_end: float, sign: float, W: np.ndarray,
@@ -355,7 +491,7 @@ def _cap_from_mesh(mesh: Mesh, d: np.ndarray, t_end: float, sign: float, W: np.n
 def _holes(model: Extruded, shapes: list[Shape], V: np.ndarray) -> list[Hole]:
     """De doorgaande gaten: een boring rondom loodrecht op de as (door een wand) of langs de as (de hele lengte)."""
     cos_t, sin_t = math.cos(math.radians(PARALLEL_DEG)), math.sin(math.radians(PARALLEL_DEG))
-    poly = np.array(model.vertices())
+    poly = outline(model)
     out = []
     for s in shapes:
         if not (s.kind == "cilinder" and s.hole and s.reliable and s.coverage_deg >= 270.0):
@@ -388,7 +524,7 @@ def _explained(model: Extruded, V: np.ndarray, W: np.ndarray, measured: np.ndarr
     """Welk deel van het gemeten oppervlak binnen 0,5 mm van het model ligt (zijden, eindvlakken en gaten)."""
     q = V - model.o
     U, Vv, T = q @ model.u, q @ model.v, q @ model.d
-    poly = np.array(model.vertices())
+    poly = outline(model)
     Q = np.column_stack([U, Vv])
     side = np.full(len(V), np.inf)
     for i in range(len(poly)):
@@ -484,6 +620,68 @@ def _wall(poly: np.ndarray, p2: np.ndarray, a2: np.ndarray) -> tuple[float, floa
     return next(((hits[k], hits[k + 1]) for k in range(0, len(hits) - 1, 2) if hits[k] <= 0.0 <= hits[k + 1]), None)
 
 
+def _fillet_center(verts: np.ndarray, i: int, r: float) -> np.ndarray:
+    """Het midden van de afronding met straal r op hoekpunt i (zoals profiel_met_afrondingen het tekent)."""
+    a = _unit(verts[i] - verts[i - 1])
+    b = _unit(verts[(i + 1) % len(verts)] - verts[i])
+    turn = math.atan2(a[0] * b[1] - a[1] * b[0], float(a @ b))
+    t1 = verts[i] - a * r * math.tan(abs(turn) / 2)
+    return t1 + np.array([-a[1], a[0]]) * r * (1.0 if turn > 0 else -1.0)
+
+
+def _line_dist(P: np.ndarray, A: np.ndarray, B: np.ndarray) -> float:
+    d = _unit(B - A)
+    return abs(float((P - A)[0] * d[1] - (P - A)[1] * d[0]))
+
+
+def add_bend_radii(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, log=None) -> Extruded:
+    """Gebogen plaatwerk (v0.23): de buitenbocht is concentrisch met de binnenbocht (straal binnen + plaatdikte), maar
+    kijkt vaak naar de mat, zodat de stereo hem niet meet en de vormherkenning hem niet vindt. Bij een gefreesde beugel
+    met een afgeronde binnenhoek is de buitenhoek juist scherp. Dus per holle afronding: is er een bolle hoek zonder
+    afronding waarvan beide zijden even ver van haar midden liggen, dan beslissen de foto's (`freeform.prefer`): waar
+    het model met en zonder die buitenbocht verschilt, zien ze daar onderdeel of mat?"""
+    from dataclasses import replace
+
+    from .freeform import prefer
+
+    def mat_mesh(m):
+        mesh = surface_mesh(m)
+        return Mesh((mesh.V - t_pf) @ R, mesh.F)
+
+    verts = np.array(model.vertices())
+    n = len(verts)
+
+    def left(k):
+        a, b = verts[k] - verts[k - 1], verts[(k + 1) % n] - verts[k]
+        return a[0] * b[1] - a[1] * b[0] > 0
+
+    for i, r in sorted(model.radii.items()):
+        if left(i):
+            continue
+        c = _fillet_center(verts, i, r)
+        for j in range(n):
+            if model.radii.get(j) or not left(j):
+                continue
+            d1 = _line_dist(c, verts[j - 1], verts[j])
+            d2 = _line_dist(c, verts[j], verts[(j + 1) % n])
+            if abs(d1 - d2) > FILLET_MM or min(d1, d2) < r + 0.5:
+                continue
+            radii = _fitting_radii(verts, {**model.radii, j: 0.5 * (d1 + d2)})
+            if j not in radii:
+                continue
+            candidate = replace(model, radii=radii)
+            sharp, bent = prefer(mat_mesh(model), mat_mesh(candidate), views, K)
+            if log is not None:
+                log(f"extrusiedeel: buitenbocht R {radii[j]:.2f} om het midden van de binnenbocht R {r:.2f}? de foto's: "
+                    f"{bent} px voor, {sharp} px tegen")
+            if bent >= 50 and bent > 2 * sharp:
+                note = (f"de buitenbocht (R {radii[j]:.2f}) ligt om het midden van de binnenbocht, zoals bij gebogen "
+                        "plaat; de foto's bevestigen hem, gemeten is hij niet")
+                model = replace(candidate, notes=candidate.notes + [note])
+            break
+    return model
+
+
 MISSED_MIN_IOU = 0.5  # zo goed moet het voorspelde doorkijkje van een toegevoegd gat de mat in de foto's overlappen
 
 
@@ -515,7 +713,7 @@ def add_missed_hole(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: 
     X = R @ np.linalg.lstsq(A3, b3, rcond=None)[0] + t_pf  # in het assenstelsel van het onderdeel
     q = X - model.o
     p2, T = np.array([q @ model.u, q @ model.v]), float(q @ model.d)
-    poly = np.array(model.vertices())
+    poly = outline(model)
     if not (0.0 < T < model.length) or not _inside(p2[None], poly, np.roll(poly, -1, axis=0))[0]:
         return model
     walls = []  # (dikte, as in 3D, s0, s1, de breedte van de wand loodrecht erop)
@@ -648,11 +846,13 @@ def measure(model: Extruded, h: float, threshold: float = 0.8, imperial: bool = 
     gesnapte model en per maat een Snap."""
     from dataclasses import replace
 
-    from .snapping import length_candidates, snap
+    from .primitives import u95 as u95_shape
+    from .snapping import length_candidates, radius_candidates, snap
     snaps = []
 
-    def do(name: str, value: float, u: float, free: bool = False) -> float:
-        s = snap(name, value, u / 2.0, [] if free else length_candidates(value, imperial), threshold=threshold)
+    def do(name: str, value: float, u: float, free: bool = False, cands=None) -> float:
+        cands = cands if cands is not None else [] if free else length_candidates(value, imperial)
+        s = snap(name, value, u / 2.0, cands, threshold=threshold)
         snaps.append(s)
         return s.value
 
@@ -670,6 +870,8 @@ def measure(model: Extruded, h: float, threshold: float = 0.8, imperial: bool = 
         new = do(name, pos, u95_extruded("plaats", pos, h, model.from_plane[k]))
         lines[k] = (ang, new if q in (0, 1) else -new)
     length = do("lengte", model.length, u95_extruded("plaats", model.length, h, all(model.cap_from_plane)))
+    radii = {i: do(f"R {k + 1}", r, u95_shape(" R", r, h), cands=radius_candidates(r))  # zoals een afronding in v0.18
+             for k, (i, r) in enumerate(sorted(model.radii.items()))}
     holes = []
     for i, hole in enumerate(model.holes):
         dia = do(f"gat {i + 1} Ø", hole.diameter, u95_extruded("gat", hole.diameter, h, hole.precise))
@@ -680,7 +882,8 @@ def measure(model: Extruded, h: float, threshold: float = 0.8, imperial: bool = 
             for name, value, e in coords:
                 p = p + do(f"gat {i + 1} {name}", value, u95_extruded("plaats", abs(value), h)) * e
         holes.append(replace(hole, p=p, diameter=dia))
-    out = replace(model, lines=lines, length=length, holes=holes)
+    out = replace(model, lines=lines, length=length, holes=holes, radii=_fitting_radii(np.array(
+        profiel_uit_lijnen(lines, model.edges)), radii))
     if _area(np.array(out.vertices())) <= 0 or abs(_area(np.array(out.vertices())) / _area(np.array(model.vertices()))
                                                    - 1.0) > 0.2:
         return model, snaps  # snappen zou het profiel omklappen: het ongesnapte model
@@ -694,6 +897,8 @@ def dimensions(model: Extruded, snaps: list) -> list[dict]:
             return f"lengte langs {_axis_name(model.d, 'de as').upper()}, van eindvlak tot eindvlak: {s.reason}"
         if s.name.startswith("gat "):
             return s.reason
+        if s.name.startswith("R "):
+            return f"afronding van een hoek van het profiel: {s.reason}"
         return f"lijn van het profiel, vanaf de rand op 0: {s.reason}"
 
     return [{"name": s.name, "measured": round(float(s.measured), 3), "value": round(float(s.value), 3),
@@ -708,8 +913,10 @@ def text(model: Extruded) -> str:
     P = np.array(model.vertices())
     w, hgt = np.ptp(P, axis=0)
     holes = ", ".join(f"Ø {mm(h.diameter)}" for h in model.holes)
+    radii = ", ".join(f"R {mm(r)}" for _, r in sorted(model.radii.items()))
     return (f"profiel met {len(model.edges)} zijden, {mm(w)} x {mm(hgt)} mm, {model.orientation()} over "
             f"{mm(model.length)} mm"
+            + (f", {len(model.radii)} afronding{'en' if len(model.radii) > 1 else ''} ({radii})" if model.radii else "")
             + (f", {len(model.holes)} gat{'en' if len(model.holes) > 1 else ''} ({holes})" if model.holes else ""))
 
 
@@ -722,7 +929,11 @@ def build(model: Extruded):
     n_p = np.cross(model.u, model.v)  # de normaal van het werkvlak (de lokale y is dan v)
     plane = cq.Plane(origin=tuple(map(float, model.o)), xDir=tuple(map(float, model.u)), normal=tuple(map(float, n_p)))
     dist = model.length if float(n_p @ model.d) > 0 else -model.length
-    solid = cq.Workplane(plane).polyline(model.vertices()).close().extrude(dist)
+    start, stukken = profiel_met_afrondingen(model.vertices(), model.radii)
+    wp = cq.Workplane(plane).moveTo(*start)
+    for stuk in stukken:
+        wp = wp.lineTo(*stuk[1]) if stuk[0] == "lijn" else wp.threePointArc(stuk[1], stuk[2])
+    solid = wp.close().extrude(dist)
     for h in model.holes:
         start = h.p + (h.t0 - HOLE_MARGIN) * h.a
         cyl = cq.Solid.makeCylinder(h.diameter / 2, h.t1 - h.t0 + 2 * HOLE_MARGIN, cq.Vector(*map(float, start)),
@@ -788,6 +999,10 @@ def script(model: Extruded, snaps: list, meta: dict | None = None) -> str:
             out.append(f"{var(name)} = {f(c if q in (0, 1) else -c)}{note(name)}")
             exprs.append(f"({f(ang)}, {'' if q in (0, 1) else '-'}{var(name)})")
     out.append(f"lengte = {f(model.length)}{note('lengte')}")
+    radii = []
+    for k, (i, r) in enumerate(sorted(model.radii.items())):
+        out.append(f"R{k + 1} = {f(r)}{note(f'R {k + 1}')}")
+        radii.append(f"{i}: R{k + 1}")
     holes = []
     for i, h in enumerate(model.holes):
         out.append(f"gat{i + 1}_d = {f(h.diameter)}{note(f'gat {i + 1} Ø')}")
@@ -815,10 +1030,14 @@ def script(model: Extruded, snaps: list, meta: dict | None = None) -> str:
         "normaal = " + _vec(n_p, f) + "  # u x v; de extrusie loopt " + ("mee" if not sign else "tegen deze richting in"),
         "lijnen = [" + ", ".join(exprs) + "]",
         "zijden = " + str(list(model.edges)) + "  # per zijde van het profiel (tegen de klok in) zijn lijn",
+        "stralen = {" + ", ".join(radii) + "}  # per hoekpunt van het profiel de straal van zijn afronding",
         "",
         "",
-        "# --- Bouwfunctie (identiek aan camtocad.extrusion) ---",
+        "# --- Bouwfuncties (identiek aan camtocad.extrusion) ---",
         inspect.getsource(profiel_uit_lijnen).strip(),
+        "",
+        "",
+        inspect.getsource(profiel_met_afrondingen).strip(),
         "",
         "",
         "def punt(*delen):",
@@ -827,7 +1046,11 @@ def script(model: Extruded, snaps: list, meta: dict | None = None) -> str:
         "",
         "# --- Model ---",
         "vlak = cq.Plane(origin=oorsprong, xDir=u, normal=normaal)",
-        f"model = cq.Workplane(vlak).polyline(profiel_uit_lijnen(lijnen, zijden)).close().extrude({sign}lengte)",
+        "begin, stukken = profiel_met_afrondingen(profiel_uit_lijnen(lijnen, zijden), stralen)",
+        "rand = cq.Workplane(vlak).moveTo(*begin)",
+        "for stuk in stukken:",
+        "    rand = rand.lineTo(*stuk[1]) if stuk[0] == \"lijn\" else rand.threePointArc(stuk[1], stuk[2])",
+        f"model = rand.close().extrude({sign}lengte)",
     ]
     for dia, parts, depth, a in holes:
         out.append(f"model = model.cut(cq.Workplane().add(cq.Solid.makeCylinder({dia} / 2, {f(depth)}, punt({parts}), "

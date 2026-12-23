@@ -427,6 +427,20 @@ def view_iou(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray) -> 
     return out
 
 
+def prefer(mesh_a: Mesh, mesh_b: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray) -> tuple[int, int]:
+    """Welke van twee meshes zeggen de foto's? Waar hun silhouetten verschillen: ziet de foto daar het onderdeel
+    (objectmasker) of de zekere mat? Geeft (stemmen voor a, stemmen voor b), in pixels."""
+    va = vb = 0
+    for pose, m in views:
+        size = (m.fg.shape[1], m.fg.shape[0])
+        A, B = silhouette(mesh_a, pose, K, size), silhouette(mesh_b, pose, K, size)
+        mat = m.edge_bg if m.edge_bg is not None else m.bg
+        only_a, only_b = A & ~B, B & ~A
+        va += int(np.count_nonzero(only_a & m.fg) + np.count_nonzero(only_b & mat))
+        vb += int(np.count_nonzero(only_b & m.fg) + np.count_nonzero(only_a & mat))
+    return va, vb
+
+
 def see_through_blobs(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
                       min_px: int = 60) -> list[tuple[int, np.ndarray, np.ndarray]]:
     """Waar de foto's door de mesh heen de mat zien: per foto het grootste stuk zekere mat binnen het silhouet van de
