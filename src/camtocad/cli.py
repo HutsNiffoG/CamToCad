@@ -230,6 +230,8 @@ def _print_result(result: dict) -> None:
             print(f"  - {w}")
     if result.get("summary", {}).get("draaideel"):  # een draaideel uit de vrije vorm (v0.19)
         print(f"\nDraaideel: {result['summary']['draaideel']}")
+    if result.get("summary", {}).get("extrusiedeel"):  # een extrusiedeel uit de vrije vorm (v0.21)
+        print(f"\nExtrusiedeel: {result['summary']['extrusiedeel']}")
     names = [f for f in result.get("files", ["model.step", "model.stl", "model.py", "report.html"]) if f != "report.json"]
     print(f"\nUitvoer: {result['out_dir']} ({', '.join(names)})")
 

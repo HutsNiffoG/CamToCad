@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import pickle
+import re
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -26,7 +27,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import primitives, turning
+from . import extrusion, primitives, turning
 from .mat import get_spec, rasterize_board
 from .pipeline import ScanOptions, demo_part, run_scan
 from .render import default_camera, look_at, place, render_view, tessellate
@@ -216,7 +217,12 @@ OBJECTS = {
                                           **{"totale lengte": 30.0})),
     "nietmachine": (stapler, _free(130.0, 36.0, 44.07, {"R": [8.0], "afstand": [10.0, 30.0, 36.0, 125.0, 130.0],
                                                          "dikte": [10.0], "opening": [8.0]})),
-    "beugel3d": (bracket_3d, _free(60.0, 40.0, 40.0, {"Ø": [8.0, 10.0], "dikte": [6.0], "afstand": [40.0, 60.0]})),
+    "beugel3d": (bracket_3d, dict(_free(60.0, 40.0, 40.0, {"Ø": [8.0, 10.0], "dikte": [6.0], "afstand": [40.0, 60.0]}),
+                                  # als extrusiedeel (v0.21): de lijnen van het L-profiel (de flens links of rechts),
+                                  # de lengte, en de gaten (in de plaat Ø 8, in de flens Ø 10 op z = 26)
+                                  extr={"x": [6.0, 54.0, 60.0], "z": [6.0, 40.0], "lengte": [40.0],
+                                        "gat Ø": [8.0, 10.0], "gat x": [20.0, 40.0], "gat y": [20.0],
+                                        "gat z": [26.0]})),
 }
 
 
@@ -576,6 +582,14 @@ def truth_of(name: str, value: float, t: dict) -> float | None:
     """De ware waarde van een maat uit het rapport (None: geen waarheid, bijv. een maat die er niet hoort)."""
     if name in t:  # bovenrand, trede
         return t[name]
+    if "extr" in t and (extrusion.NAME_RE.match(name) or re.match(r"^gat \d+ [xyzuvt]$", name)):  # (v0.21)
+        what = ("gat Ø" if name.endswith(" Ø") else "gat " + name.split()[-1]) if name.startswith("gat ") else \
+            name.split()[0]
+        options = t["extr"].get(what) or []
+        if not options:
+            return None
+        c = min(options, key=lambda v: abs(v - value))
+        return c if abs(c - value) < 1.5 else None
     if "draai" in t and turning.NAME_RE.match(name):  # een maat van een draaideel (v0.19)
         what = "faas" if name.startswith("faas") else name.split()[0]
         options = t["draai"].get("diameter" if what == "boring" else what) or []
@@ -638,6 +652,8 @@ def kind_of(name: str) -> str:
         return "vorm Ø/R" if name.endswith((" Ø", " R")) else "vorm afstand"
     if turning.NAME_RE.match(name):  # maten van een draaideel (v0.19)
         return "draaideel"
+    if extrusion.NAME_RE.match(name):  # maten van een extrusiedeel (v0.21); de plaats van een gat: 'positie'
+        return "extrusiedeel"
     if name.startswith("verzinking"):
         return "verzinking"
     if name.startswith("kamerboring"):
@@ -658,7 +674,7 @@ def kind_of(name: str) -> str:
 
 
 KINDS = ("hoogte", "lengte", "gat", "verzinking", "kamerboring", "blind gat", "sleuf", "positie", "afronding",
-         "bovenrand", "trede", "vrije vorm", "vorm Ø/R", "vorm afstand", "draaideel")
+         "bovenrand", "trede", "vrije vorm", "vorm Ø/R", "vorm afstand", "draaideel", "extrusiedeel")
 
 
 def _load(run_dir: Path, sc: str) -> tuple[dict | None, dict | None]:

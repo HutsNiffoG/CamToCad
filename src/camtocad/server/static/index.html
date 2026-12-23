@@ -163,7 +163,7 @@
       <select id="vorm">
         <option value="auto">automatisch (plat model, anders de vorm als mesh)</option>
         <option value="plat">plat (parametrisch model met maten)</option>
-        <option value="vrij">niet plat: de vorm als mesh (STL, 3MF), met vlakken en cilinders (STEP); een draaideel als model</option>
+        <option value="vrij">niet plat: de vorm als mesh (STL, 3MF), met vlakken en cilinders (STEP); een draaideel of extrusiedeel als model</option>
       </select>
       <label for="meetlijn">Meetlijn X</label>
       <span><input id="meetlijn" type="number" inputmode="decimal" step="0.05" min="95" max="105" placeholder="100,0"> mm</span>
@@ -530,6 +530,8 @@ async function load() {
           .map((f) => `<a href="scans/${s.id}/${f}">${names[f]}</a>`).join(" · ");
         if (s.summary && s.summary.draaideel)  // een draaideel uit de vrije vorm (v0.19)
           body += `<div class="muted">draaideel: ${esc(s.summary.draaideel)}</div>`;
+        if (s.summary && s.summary.extrusiedeel)  // een extrusiedeel uit de vrije vorm (v0.21)
+          body += `<div class="muted">extrusiedeel: ${esc(s.summary.extrusiedeel)}</div>`;
         else if (s.summary && s.summary.objectklasse && s.summary.objectklasse.startsWith("vrije vorm"))
           body += `<div class="muted">vrije vorm: ${esc(s.summary.buitenmaten || "")}` +
             (s.summary.vormen ? `; ${esc(s.summary.vormen)}` : "") + `</div>`;

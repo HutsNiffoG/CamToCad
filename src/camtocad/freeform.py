@@ -427,6 +427,37 @@ def view_iou(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray) -> 
     return out
 
 
+def see_through(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
+                min_px: int = 60) -> tuple[int, np.ndarray | None]:
+    """Zien de foto's door de mesh heen de mat? Per foto de stukken zekere mat binnen het silhouet van de mesh (eerst
+    `erode_px` px gekrompen: langs de rand is dat afronding; dan minstens `min_px` px): een gat of uitsparing die het
+    model mist. Geeft het aantal foto's met zo'n stuk, en waar het ongeveer zit (mat-mm: het punt het dichtst bij de
+    kijkstralen door het midden van het grootste stuk per foto), of None."""
+    kernel = np.ones((2 * erode_px + 1, 2 * erode_px + 1), np.uint8)
+    rays = []
+    for pose, m in views:
+        P = silhouette(mesh, pose, K, (m.fg.shape[1], m.fg.shape[0]))
+        mat = m.edge_bg if m.edge_bg is not None else m.bg
+        res = cv2.erode((P & mat).astype(np.uint8), kernel)
+        n, _, stats, cents = cv2.connectedComponentsWithStats(res, connectivity=8)
+        if n < 2:
+            continue
+        k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        if stats[k, cv2.CC_STAT_AREA] >= min_px:
+            d = pose.R.T @ np.linalg.solve(K, [cents[k][0], cents[k][1], 1.0])
+            rays.append((pose.center, d / np.linalg.norm(d)))
+    if len(rays) < 2:
+        return len(rays), None
+    A, b = np.zeros((3, 3)), np.zeros(3)
+    for c, d in rays:
+        Pm = np.eye(3) - np.outer(d, d)
+        A += Pm
+        b += Pm @ c
+    X = np.linalg.lstsq(A, b, rcond=None)[0]
+    spread = np.sqrt(np.mean([np.sum(((np.eye(3) - np.outer(d, d)) @ (X - c)) ** 2) for c, d in rays]))
+    return len(rays), (X if spread < 5.0 else None)
+
+
 def reconstruct(views: list[tuple[Pose, ViewMasks]], K: np.ndarray, lo, hi, h: float = 0.5, images=None,
                 info: dict | None = None, workers: int = 4) -> Mesh:
     """De buitenvorm van het onderdeel tussen `lo` en `hi` (mat-mm) als gesloten mesh. Met `images` (naam → het

@@ -21,9 +21,9 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import (__version__, blindhole, cadmodel, calib, counterbore, countersink, debug, edgefit, freeform, holes, hull,
-               initial, masks, placement, preflight, primitives, prismcheck, profile, report, silhouette, tone, turning,
-               uncertainty)
+from . import (__version__, blindhole, cadmodel, calib, counterbore, countersink, debug, edgefit, extrusion, freeform,
+               holes, hull, initial, masks, placement, preflight, primitives, prismcheck, profile, report, silhouette,
+               tone, turning, uncertainty)
 from .cadhelpers import afgeronde_hoeken
 from .imgio import IMAGE_EXT, PhotoInfo, heif_supported, imwrite, read_color, read_gray, read_info, split_chroma
 from .mat import MatSpec, get_spec, rasterize_board
@@ -38,6 +38,8 @@ FREE_FALLBACK_IOU = 0.93  # auto (v0.19): past het platte model niet, dan de vri
 TURN_IOU = 0.97  # draaideel (v0.19): het rondgedraaide model moet minstens zo goed op de silhouetten passen,
 TURN_IOU_SLACK = 0.01  # en hooguit zoveel minder goed dan de mesh zelf
 TURN_SIMPLER = 0.002  # v0.20: een profiel met minder trappen wint, tenzij het andere zoveel beter past
+SEE_THROUGH_VIEWS = 2  # v0.21: in zoveel foto's door het model heen mat (een stuk van minstens 60 px, na 2 px
+# krimpen): het model mist een gat. Het gat in de flens van de L-beugel: 113 en 183 px; de rand elders hooguit 14
 
 
 class ScanError(ValueError):
@@ -1095,6 +1097,7 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         turned, turned_why = turning.detect(part_mesh, shapes, stereo=measured)
         turned_iou = float("nan")
         candidates: list[turning.Turned] = []
+        sil = None
         if turned is not None or frac < FREE_STEREO_WARN:
             sil = turning.Silhouettes(views, cam.K, R, t_pf)
             if turned is not None:  # de diameters op de silhouetten: daar ziet elke foto de buitenkant als rand
@@ -1122,6 +1125,24 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                           f"{np.median(ious):.3f})")
         if turned is None:
             log(f"geen draaideel: {turned_why}")
+        # extrusiedeel (v0.21, extrusion.py): een profiel uitgetrokken langs een as, met doorgaande gaten
+        extruded, ext_iou = None, float("nan")
+        if turned is None:
+            ext_model, ext_why = extrusion.detect(part_mesh, shapes, stereo=measured)
+            if ext_model is not None:
+                sil = sil or turning.Silhouettes(views, cam.K, R, t_pf)
+                ext_model = extrusion.refine_holes(ext_model, sil, log=log)
+                em = extrusion.surface_mesh(ext_model)
+                e_ious = [v for v in freeform.view_iou(freeform.Mesh((em.V - t_pf) @ R, em.F), views, cam.K)
+                          if np.isfinite(v)]
+                iou = float(np.median(e_ious)) if e_ious else float("nan")
+                log(f"extrusiedeel ({ext_model.orientation()}): silhouet-IoU {iou:.4f} (de mesh {np.median(ious):.4f})")
+                if iou >= max(TURN_IOU, float(np.median(ious)) - TURN_IOU_SLACK):
+                    extruded, ext_iou = ext_model, iou
+                else:
+                    ext_why = f"het uitgetrokken profiel past minder goed op de foto's (silhouet-IoU {iou:.3f})"
+            if extruded is None:
+                log(f"geen extrusiedeel: {ext_why}")
         lo_r, hi_r = freeform.robust_extent(part_mesh)  # zonder losse uitschieters
         ext = hi_r - np.array([lo_r[0], lo_r[1], 0.0])
         info.update({"stereo_deel_oppervlak": round(frac, 3), "iou_mediaan": round(float(np.median(ious)), 4),
@@ -1162,12 +1183,25 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             u = primitives.u95(m["name"], m["value"], h)
             dims.append({"name": m["name"], "measured": m["value"], "u95": round(u, 2), "sigma": round(u / 2, 3),
                          "value": round(m["value"], 2), "snapped": False, "reason": m["text"]})
-        turned_data = None
+        turned_data = extruded_data = None
         if turned is not None:
             turned_data, dims, files = turned_output(turned, turned_iou, files)
+            model_mesh = turning.surface_mesh(turned_data["model"])
+        if extruded is not None:
+            extruded_data, dims, files = extruded_output(extruded, ext_iou, files)
+            model_mesh = extrusion.surface_mesh(extruded_data["model"])
+        level3 = turned_data is not None or extruded_data is not None
+        if level3:
             warnings[:] = [w for w in warnings if not w.startswith("vrije vorm (uitvoerniveau 0)")]
-            previews_model = {k: freeform.render_preview(turning.surface_mesh(turned_data["model"]), freeform.VIEWS[k])
-                              for k in ("schuin", "voor")}
+            # v0.21: zien de foto's door het model heen de mat, dan mist het een gat (dat de vrije vorm niet herkende)
+            n_through, where = freeform.see_through(freeform.Mesh((model_mesh.V - t_pf) @ R, model_mesh.F), views, cam.K)
+            if n_through >= SEE_THROUGH_VIEWS:
+                at = "" if where is None else " bij ({:.0f}, {:.0f}, {:.0f}) mm".format(*(R @ where + t_pf))
+                log(f"in {n_through} foto's is door het model heen mat te zien{at}")
+                warnings.append(f"in {n_through} foto's is door het model heen de mat te zien{at}: daar zit "
+                                "waarschijnlijk een gat of uitsparing die het model mist (de vrije vorm herkende hem "
+                                "niet). Controleer het model op die plek; de mesh van de scan staat in scan.stl")
+            previews_model = {k: freeform.render_preview(model_mesh, freeform.VIEWS[k]) for k in ("schuin", "voor")}
         elapsed = time.time() - t_start
         summary = {
             "objectklasse": "vrije vorm (uitvoerniveau 0): een mesh, geen parametrisch model",
@@ -1186,6 +1220,14 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
             "betrouwbaarheid": "indicatief (vrije vorm)",
             "rekentijd": f"{elapsed:.0f} s",
         }
+        if extruded_data is not None:
+            summary.update({
+                "objectklasse": "extrusiedeel (uitvoerniveau 3): een parametrisch model, het profiel uitgetrokken langs "
+                                "een as, met de doorgaande gaten",
+                "extrusiedeel": extruded_data["text"],
+                "silhouet-IoU": f"model mediaan {ext_iou:.4f}; mesh mediaan {np.median(ious):.4f}",
+                "betrouwbaarheid": "indicatief (extrusiedeel)",
+            })
         if turned_data is not None:
             summary.update({
                 "objectklasse": "draaideel (uitvoerniveau 3): een parametrisch model, het profiel rondgedraaid om de as",
@@ -1196,13 +1238,13 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         data = {
             "title": f"Scan '{scan_name}' — camtocad {__version__}",
             "camtocad": __version__,
-            "niveau": 0 if turned_data is None else 3,
+            "niveau": 3 if level3 else 0,
             "summary": summary,
             "dimensions": dims,
             "uncertainty_model": {"methode": "indicatief (vrije vorm): buitenmaten 0,5 mm + 0,5%, maten uit vlakken "
                                              "en cilinders naar de roosterafstand", "scale_rel": 0.0},
             "warnings": warnings,
-            "files": ({"stl": "model.stl", "3mf": "model.3mf", "json": "report.json"} if turned_data is None else
+            "files": ({"stl": "model.stl", "3mf": "model.3mf", "json": "report.json"} if not level3 else
                       {"step": "model.step", "stl": "model.stl", "py": "model.py", "scan_stl": "scan.stl",
                        "scan_3mf": "scan.3mf", "json": "report.json"})
             | ({"referentie": "referentie.step"} if "referentie.step" in files else {}),
@@ -1218,11 +1260,12 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         }
         if turned_data is not None:
             data["draaideel"] = {k: v for k, v in turned_data.items() if k != "model"}
-        report.write_freeform(out, data, previews, shape_previews,
-                              previews_model if turned_data is not None else None)
-        log(f"klaar in {elapsed:.0f} s: {out / ('model.step' if turned_data is not None else 'model.stl')}")
+        if extruded_data is not None:
+            data["extrusiedeel"] = {k: v for k, v in extruded_data.items() if k != "model"}
+        report.write_freeform(out, data, previews, shape_previews, previews_model if level3 else None)
+        log(f"klaar in {elapsed:.0f} s: {out / ('model.step' if level3 else 'model.stl')}")
         return {"summary": summary, "dimensions": dims, "warnings": warnings, "out_dir": str(out),
-                "niveau": 0 if turned_data is None else 3, "files": files}
+                "niveau": 3 if level3 else 0, "files": files}
 
     def turned_output(turned: turning.Turned, iou: float, files: list[str]) -> tuple[dict, list[dict], list[str]]:
         """Draaideel (v0.19): snappen, het solid en het script; de mesh heet dan scan.stl en scan.3mf."""
@@ -1258,6 +1301,44 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 "vormen": turned.used, "niet_verklaard": turned.unexplained,
                 "profiel": [[round(t, 4), round(r, 4)] for t, r in model.profile()]}
         return data, tdims, new_files
+
+    def extruded_output(ext: extrusion.Extruded, iou: float, files: list[str]) -> tuple[dict, list[dict], list[str]]:
+        """Extrusiedeel (v0.21): snappen, het solid en het script; de mesh heet dan scan.stl en scan.3mf."""
+        model, snaps = extrusion.measure(ext, h_mesh[0], threshold=opts.snap_threshold, imperial=opts.imperial)
+        edims = extrusion.dimensions(model, snaps)
+        os.replace(out / "model.stl", out / "scan.stl")
+        os.replace(out / "model.3mf", out / "scan.3mf")
+        cadmodel.export(extrusion.build(model), out / "model")
+        (out / "model.py").write_text(extrusion.script(model, snaps, {"scan": scan_name}), encoding="utf-8")
+        text = extrusion.text(model)
+        log(f"extrusiedeel: {text}; {100 * ext.explained:.0f}% van het gemeten oppervlak verklaard, "
+            f"silhouet-IoU {iou:.4f}")
+        warnings.append("extrusiedeel: het model is het profiel, uitgetrokken langs de as, met de doorgaande gaten. Wat "
+                        "daar niet in past (een afronding, een blind of schuin gat, een gat dat de vrije vorm niet "
+                        "herkende), zit er niet in; de mesh van de scan staat in scan.stl")
+        if ext.unexplained:
+            warnings.append("niet in het extrusiedeel: " + ", ".join(ext.unexplained) + " (zie de tabel met vormen)")
+        rough = [f"gat {i + 1}" for i, h in enumerate(model.holes) if not h.precise]
+        if rough:
+            warnings.append("extrusiedeel: " + ", ".join(rough) + " komt uit de mesh, niet uit de silhouetten (er "
+                            "was door het gat geen mat te zien): de diameter is onzeker")
+        warnings.extend(f"extrusiedeel: {n}" for n in ext.notes)
+        new_files = ["report.html", "model.step", "model.stl", "model.py", "scan.stl", "scan.3mf"]
+        new_files += [f for f in files if f == "referentie.step"] + ["report.json"]
+
+        def r(v):
+            return [round(float(x), 4) for x in v]
+
+        data = {"text": text, "model": model, "orientatie": model.orientation(), "oorsprong_mm": r(model.o),
+                "u": r(model.u), "v": r(model.v), "as": r(model.d), "lengte_mm": round(model.length, 4),
+                "lijnen": [[round(a, 4), round(c, 4)] for a, c in model.lines], "zijden": list(model.edges),
+                "namen": extrusion.line_names(model), "profiel": [r(p) for p in model.vertices()],
+                "gaten": [{"diameter_mm": round(h.diameter, 4), "punt_mm": r(h.p), "richting": r(h.a),
+                           "van_mm": round(h.t0, 4), "tot_mm": round(h.t1, 4), "op_silhouetten": h.precise}
+                          for h in model.holes],
+                "verklaard": round(ext.explained, 4), "silhouet_iou": round(iou, 4), "vormen": ext.used,
+                "niet_verklaard": ext.unexplained}
+        return data, edims, new_files
 
     if opts.shape == "vrij":
         return free_form("gekozen bij het starten van de scan")

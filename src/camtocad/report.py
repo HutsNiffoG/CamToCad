@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -143,6 +144,41 @@ FREE_INTRO = ("Dit onderdeel is als <b>vrije vorm</b> verwerkt (uitvoerniveau 0)
               "maten; dat maakt de scan van platte onderdelen en van draaidelen.")
 TURNED_INTRO = ("Dit onderdeel is herkend als <b>draaideel</b> (uitvoerniveau 3): een parametrisch model, het profiel "
                 "rondgedraaid om de as, met benoemde maten. De scan zelf staat als mesh in scan.stl en scan.3mf.")
+EXTRUDED_INTRO = ("Dit onderdeel is herkend als <b>extrusiedeel</b> (uitvoerniveau 3): een parametrisch model, een "
+                  "profiel uitgetrokken langs een as, met de doorgaande gaten en benoemde maten. De scan zelf staat als "
+                  "mesh in scan.stl en scan.3mf.")
+
+
+def _extrusion_svg(ext: dict, width: int = 480, height: int = 300) -> str:
+    """Het profiel van een extrusiedeel als tekening, met bij elke lijn zijn naam en plaats (vanaf de rand op 0)."""
+    pts = np.array(ext["profiel"], float)
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    span = np.maximum(hi - lo, 1e-6)
+    scale = min((width - 90) / span[0], (height - 60) / span[1])
+    x0 = 45 + (width - 90 - scale * span[0]) / 2 - scale * lo[0]
+    y0 = height - 30 - (height - 60 - scale * span[1]) / 2 + scale * lo[1]
+
+    def xy(p) -> tuple[float, float]:
+        return x0 + scale * p[0], y0 - scale * p[1]
+
+    poly = " ".join(f"{x:.1f},{y:.1f}" for x, y in map(xy, pts))
+    labels, done = [], set()
+    for i, k in enumerate(ext["zijden"]):
+        name = ext["namen"][k]
+        if not name or k in done:
+            continue
+        done.add(k)
+        ang, c = ext["lijnen"][k]
+        n = np.array([math.cos(math.radians(ang)), math.sin(math.radians(ang))])
+        mid = 0.5 * (pts[i] + pts[(i + 1) % len(pts)])
+        x, y = xy(mid + n * (14.0 / scale))
+        straight = abs(ang / 90.0 - round(ang / 90.0)) < 1e-6
+        value = (c if round(ang / 90.0) % 4 in (0, 1) else -c) if straight else c
+        labels.append(f'<text x="{x:.1f}" y="{y + 4:.1f}" text-anchor="middle">{html.escape(name)} = {value:g}</text>')
+    return (f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="profiel van het extrusiedeel" '
+            'style="width:100%;height:auto;border:1px solid var(--line);border-radius:6px">'
+            f'<polygon points="{poly}" fill="#99bddb" fill-opacity="0.45" stroke="currentColor" stroke-width="1.2"/>'
+            f'<g font-size="12" fill="currentColor">{"".join(labels)}</g></svg>')
 
 
 def _turned_fit_text(turned: dict) -> str:
@@ -220,7 +256,18 @@ def write_freeform(out_dir: Path, data: dict, previews: dict[str, np.ndarray],
                    f"<td class=\"muted\">{html.escape(s.get('reason', ''))}</td></tr>"
                    for s in data.get("dimensions", []))
     turned = data.get("draaideel")
+    extruded = data.get("extrusiedeel")
+    kind = "draaideel" if turned else "extrusiedeel" if extruded else "vrije vorm"
     turned_html = ""
+    if extruded:
+        holes = extruded.get("gaten", [])
+        turned_html = f"""<h2>Extrusiedeel</h2>
+<p>{html.escape(extruded['text'])}. Het model is het profiel hieronder, uitgetrokken langs de as{
+' met de gaten erin' if holes else ''}: <a href="model.step">model.step</a> (solid) en <a href="model.py">model.py</a>
+(CadQuery, met de maten als variabelen). {100 * extruded['verklaard']:.0f}% van het met stereo gemeten oppervlak ligt
+binnen 0,5 mm van het model; in de foto's past het met een silhouet-IoU van {extruded['silhouet_iou']:.4f}.</p>
+<div class="views">{''.join(figures(model_previews or {}))}<figure>{_extrusion_svg(extruded)}<figcaption>profiel (de
+plaats van elke lijn vanaf de rand op 0)</figcaption></figure></div>"""
     if turned:
         turned_html = f"""<h2>Draaideel</h2>
 <p>{html.escape(turned['text'])}. Het model is het profiel hieronder, rondgedraaid om de as:
@@ -267,7 +314,7 @@ silhouetten. Hun omhullende bestaat zelf uit vlakke stukken, en boven een vlakke
                     for v in data.get("files", {}).values())
     page = f"""<!doctype html>
 <html lang="nl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cam-to-CAD {'draaideel' if turned else 'vrije vorm'}</title>
+<title>Cam-to-CAD {kind}</title>
 <style>
 :root {{ --bg:#fff; --fg:#1d232b; --muted:#5b6673; --line:#d8dde3; }}
 @media (prefers-color-scheme: dark) {{ :root {{ --bg:#15191e; --fg:#e6e9ed; --muted:#9aa4af; --line:#2c333b; }} }}
@@ -283,11 +330,11 @@ figure {{ margin:0; }} figure img {{ width:100%; height:auto; border:1px solid v
   background:#fff; }} figcaption {{ color:var(--muted); font-size:.9rem; }}
 .key {{ display:inline-block; width:12px; height:12px; border-radius:3px; vertical-align:-1px; margin:0 4px 0 10px; }}
 </style></head><body><main>
-<h1>Cam-to-CAD: {'draaideel' if turned else 'vrije vorm'}</h1>
+<h1>Cam-to-CAD: {kind}</h1>
 <p class="muted">{html.escape(data.get('title', ''))}</p>
-<p>{TURNED_INTRO if turned else FREE_INTRO}</p>
+<p>{TURNED_INTRO if turned else EXTRUDED_INTRO if extruded else FREE_INTRO}</p>
 {turned_html}
-<h2>{'Scan (mesh)' if turned else 'Aanzichten'}</h2>
+<h2>{'Scan (mesh)' if turned or extruded else 'Aanzichten'}</h2>
 <div class="views">{''.join(figs)}</div>
 <p class="muted"><span class="key" style="background:#99bddb"></span>gemeten met stereo
 <span class="key" style="background:#f5b873"></span>alleen uit de silhouetten: hier kan het model te vol zijn, waar

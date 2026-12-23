@@ -1,0 +1,118 @@
+"""Extrusiedelen (v0.21, V20 niveau 2): een profiel uitgetrokken langs een as, met doorgaande gaten."""
+
+import math
+
+import numpy as np
+import pytest
+from sdfmesh import box, cylinder, sdf_mesh
+
+from camtocad import extrusion, primitives
+
+
+def l_bracket(P):
+    """Op de plaat: plaat 60 x 40 x 6, flens 6 dik en 40 hoog aan de rechterkant (x 54..60), gat Ø 8 door de plaat op
+    (20, 20). Het profiel (een L) ligt in het XZ-vlak, uitgetrokken langs Y over 40 mm."""
+    body = np.maximum(box(P, (0, 0, 0), (60, 40, 6)), box(P, (54, 0, 0), (60, 40, 40)))
+    return np.minimum(body, -cylinder(P, (20, 20, -5), (0, 0, 1), 4.0, 0, 20))
+
+
+def detect(fn, lo, hi):
+    mesh = sdf_mesh(fn, lo, hi)
+    stereo = mesh.V[:, 2] > 0.01  # de onderkant ziet geen foto
+    shapes = primitives.detect(mesh, stereo=stereo)
+    return mesh, shapes, *extrusion.detect(mesh, shapes, stereo=stereo)
+
+
+@pytest.fixture(scope="module")
+def bracket():
+    return detect(l_bracket, (-3, -3, -3), (63, 43, 43))
+
+
+def test_an_l_bracket(bracket):
+    """Langs Y uitgetrokken; het profiel is de L, met de lijnen op de ware plaats vanaf de randen; het gat door de
+    plaat; gesnapt alles precies op de ontwerpmaat."""
+    _, _, model, why = bracket
+    assert model is not None, why
+    assert model.orientation() == "uitgetrokken langs Y" and model.length == pytest.approx(40.0, abs=0.15)
+    assert model.u @ [1, 0, 0] == pytest.approx(1.0) and model.v @ [0, 0, 1] == pytest.approx(1.0)
+    P = np.array(model.vertices())
+    assert sorted(map(tuple, np.round(P, 0))) == sorted([(0, 0), (60, 0), (60, 40), (54, 40), (54, 6), (0, 6)])
+    assert np.abs(P - np.round(P)).max() < 0.15 and all(model.from_plane)
+    (hole,) = model.holes
+    assert hole.diameter == pytest.approx(8.0, abs=0.35) and abs(hole.a @ [0, 0, 1]) == pytest.approx(1.0)
+    assert hole.t1 - hole.t0 == pytest.approx(6.0, abs=0.15)
+    assert model.explained > 0.95 and not model.unexplained
+    snapped, snaps = extrusion.measure(model, h=0.5)
+    dims = {d["name"]: d for d in extrusion.dimensions(snapped, snaps)}
+    assert {n: dims[n]["value"] for n in ("x 1", "x 2", "z 1", "z 2", "lengte", "gat 1 x", "gat 1 y")} == {
+        "x 1": 54.0, "x 2": 60.0, "z 1": 6.0, "z 2": 40.0, "lengte": 40.0, "gat 1 x": 20.0, "gat 1 y": 20.0}
+    assert all(dims[n]["snapped"] for n in dims if n != "gat 1 Ø")  # de diameter uit de mesh is onzeker
+
+
+def test_the_solid_and_the_script_agree(bracket):
+    """Het solid heeft het volume van de ware beugel; het gegenereerde script levert hetzelfde model."""
+    pytest.importorskip("cadquery")
+    _, _, model, _ = bracket
+    snapped, snaps = extrusion.measure(model, h=0.5)
+    snapped.holes[0].diameter = 8.0
+    truth = 60 * 40 * 6 + 6 * 40 * 34 - math.pi * 16 * 6
+    solid = extrusion.build(snapped)
+    assert solid.val().Volume() == pytest.approx(truth, rel=1e-3)
+    text = extrusion.script(snapped, snaps, {"scan": "beugel"})
+    ns: dict = {}
+    exec(compile(text, "model.py", "exec"), ns)  # noqa: S102 - ons eigen, net gegenereerde script
+    assert ns["model"].val().Volume() == pytest.approx(solid.val().Volume(), rel=1e-6)
+    assert "x1 = 54.0" in text and "lengte = 40.0" in text and "gat1_x = 20.0" in text
+    assert extrusion.surface_mesh(snapped).volume() == pytest.approx(truth, rel=0.01)
+
+
+def test_parts_that_are_not_extruded():
+    """Een blok met een verhoging op een hoek (langs elke richting een vlak halverwege; met een verhoging over de hele
+    breedte is het wel een extrusiedeel, met een L als profiel), en een liggende as (cilinders, geen vlakken)."""
+    _, _, model, why = detect(lambda P: np.maximum(box(P, (0, 0, 0), (60, 30, 10)), box(P, (0, 0, 0), (25, 15, 20))),
+                              (-3, -3, -3), (63, 33, 23))
+    assert model is None and "halverwege" in why, why
+    _, _, model, why = detect(lambda P: cylinder(P, (0, 15, 10), (1, 0, 0), 10.0, 5, 55), (2, 2, -3), (58, 28, 23))
+    assert model is None, why
+
+
+def test_the_profile_from_lines():
+    """De hoekpunten zijn de snijpunten van de lijnen van opeenvolgende zijden, ook met een schuine zijde (een
+    rechthoek 30 x 20 met een faas van 5 mm op de hoek rechtsboven)."""
+    lijnen = [(270.0, 0.0), (0.0, 30.0), (45.0, 45 / math.sqrt(2)), (90.0, 20.0), (180.0, 0.0)]
+    P = extrusion.profiel_uit_lijnen(lijnen, [0, 1, 2, 3, 4])
+    assert np.allclose(P, [(0, 0), (30, 0), (30, 15), (25, 20), (0, 20)], atol=1e-9)
+
+
+@pytest.mark.slow
+@pytest.mark.stress
+def test_an_extruded_part_from_photos(tmp_path):
+    """Van begin tot eind: de L-beugel met textuur (32 foto's), tot v0.20 een vrije vorm, wordt een extrusiedeel. Elke
+    maat binnen zijn U95, wat gesnapt is precies op de ontwerpmaat; het gat in de plaat op de silhouetten (Ø 8);
+    model.step, model.py, de scan als mesh en de vlakken in referentie.step zijn er, en het script levert hetzelfde
+    solid. (Dit is ook de test van begin tot eind van de vrije vorm met textuur.)"""
+    import json
+
+    from camtocad import stresstest
+    cq = pytest.importorskip("cadquery")
+    cfg = dict(stresstest.SCENARIOS["vrij_beugel"], rings=((35.0, 12), (55.0, 10), (72.0, 6)), top_views=4)
+    summary = stresstest.run("vrij_beugel", tmp_path / "run", cfg=cfg, log=lambda m: None)
+    assert summary["status"] == "OK", summary["log"][-3:]
+    res = tmp_path / "run" / "vrij_beugel" / "resultaat"
+    report = json.loads((res / "report.json").read_text(encoding="utf-8"))
+    assert report["niveau"] == 3 and report["extrusiedeel"]["orientatie"] == "uitgetrokken langs Y"
+    dims = {d["name"]: d for d in report["dimensions"]}
+    truth = stresstest.OBJECTS["beugel3d"][1]
+    for name, d in dims.items():
+        t = stresstest.truth_of(name, d["measured"], truth)
+        assert t is not None and abs(d["measured"] - t) <= d["u95"], (name, d)
+        assert not d["snapped"] or d["value"] == t, (name, d)
+    assert dims["gat 1 Ø"]["value"] == 8.0 and report["extrusiedeel"]["gaten"][0]["op_silhouetten"]
+    assert {dims[n]["value"] for n in ("z 1", "z 2")} == {6.0, 40.0} and dims["lengte"]["value"] == 40.0
+    for name in ("model.step", "model.stl", "model.py", "scan.stl", "scan.3mf", "referentie.step", "report.html"):
+        assert (res / name).exists(), name
+    assert "extrusiedeel" in (res / "report.html").read_text(encoding="utf-8")
+    ns: dict = {}
+    exec(compile((res / "model.py").read_text(encoding="utf-8"), "model.py", "exec"), ns)  # noqa: S102
+    step = cq.importers.importStep(str(res / "model.step")).val().Volume()
+    assert ns["model"].val().Volume() == pytest.approx(step, rel=1e-6)
