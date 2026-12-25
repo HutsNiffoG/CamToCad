@@ -185,6 +185,27 @@ def test_the_bend_outside_from_the_photos():
     views, K = exact_views(milled, target=(20, 15, 10))
     assert extrusion.add_bend_radii(model, views, K, np.eye(3), np.zeros(3)).radii == {3: 3.0}
 
+
+def test_the_profile_on_the_silhouettes():
+    """v0.24: de zijden zonder vlak en de stralen op de silhouetten (exacte maskers van de gebogen plaat). Het begin
+    zoals uit de mesh: de kopse kant van het liggende been 0,3 mm te ver (er is daar geen betrouwbaar vlak), de
+    binnenbocht 0,25 mm te klein; de buitenbocht volgt de binnenbocht (om hetzelfde midden)."""
+    pytest.importorskip("cadquery")
+    from camtocad import stresstest, turning
+    views, K = exact_views(stresstest.sheet_bracket().translate((20, 15, 0)), target=(20, 15, 10))
+    lines = [(270.0, 0.0), (0.0, 40.0), (90.0, 3.0), (180.0, -3.0), (90.0, 30.0), (180.0, 0.3)]
+    model = extrusion.Extruded(o=np.zeros(3), u=np.array([1.0, 0, 0]), v=np.array([0, 0, 1.0]), d=np.array([0, 1.0, 0]),
+                               length=30.0, lines=lines, edges=[0, 1, 2, 3, 4, 5], radii={0: 5.75, 3: 2.75},
+                               bends={0: 3}, from_plane=[True, True, True, True, True, False])
+    sil = turning.Silhouettes(views, K, np.eye(3), np.zeros(3))
+    out = extrusion.refine_profile(model, views, K, np.eye(3), np.zeros(3), sil)
+    P = np.array(out.vertices()) + [out.o[0], out.o[2]]
+    assert P[:, 0].min() == pytest.approx(0.0, abs=0.05) and all(out.from_plane) and out.radii_precise
+    assert out.radii[3] == pytest.approx(3.0, abs=0.1) and out.radii[0] == pytest.approx(6.0, abs=0.1)
+    snapped, snaps = extrusion.measure(out, h=0.5)
+    dims = {d["name"]: d for d in extrusion.dimensions(snapped, snaps)}
+    assert {n: d["value"] for n, d in dims.items() if n.startswith("R ")} == {"R 1": 6.0, "R 2": 3.0}
+
 @pytest.mark.slow
 @pytest.mark.stress
 def test_an_extruded_part_from_photos(tmp_path):

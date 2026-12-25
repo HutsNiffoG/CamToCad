@@ -1134,6 +1134,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 ext_model = extrusion.refine_holes(ext_model, sil, log=log)
                 # v0.23: de buitenbocht van gebogen plaat (om het midden van de binnenbocht), als de foto's hem zien
                 ext_model = extrusion.add_bend_radii(ext_model, views, cam.K, R, t_pf, log=log)
+                # v0.24: de zijden zonder vlak en de stralen op de silhouetten
+                ext_model = extrusion.refine_profile(ext_model, views, cam.K, R, t_pf, sil, log=log)
                 # v0.22: zien de foto's door het model heen de mat, dan daar het gat dat de vrije vorm miste
                 ext_model = extrusion.add_missed_hole(ext_model, views, cam.K, R, t_pf, sil, log=log)
                 em = extrusion.surface_mesh(ext_model)

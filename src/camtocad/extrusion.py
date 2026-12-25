@@ -70,6 +70,8 @@ class Extruded:
     edges: list[int]
     holes: list[Hole] = field(default_factory=list)
     radii: dict[int, float] = field(default_factory=dict)  # per hoekpunt de straal van zijn afronding (v0.23)
+    radii_precise: bool = False  # de stralen op de silhouetten gefit (v0.24; anders uit de mesh)
+    bends: dict[int, int] = field(default_factory=dict)  # buitenbocht → binnenbocht (gebogen plaat: om hetzelfde midden)
     from_plane: list[bool] = field(default_factory=list)
     cap_from_plane: tuple[bool, bool] = (True, True)
     explained: float = 0.0
@@ -620,6 +622,137 @@ def _wall(poly: np.ndarray, p2: np.ndarray, a2: np.ndarray) -> tuple[float, floa
     return next(((hits[k], hits[k + 1]) for k in range(0, len(hits) - 1, 2) if hits[k] <= 0.0 <= hits[k + 1]), None)
 
 
+def _arc_at(a, m, b, fracs) -> list[tuple[float, float]]:
+    """Punten op de boog door a, m en b, op de gegeven delen van de weg van a naar b."""
+    pts = _arc(a, m, b, 1000)
+    return [pts[min(999, max(0, round(f * 1000) - 1))] for f in fracs]
+
+
+def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, sil, gate_px: float = 3.0,
+                   max_change: float = 1.5, log=None) -> Extruded:
+    """Het profiel op de silhouetten (v0.24): de zijden die niet uit een gemeten vlak komen (de mesh rondt daar af,
+    of er was geen vlak) en de stralen van de afrondingen (uit de mesh ~0,15 mm te klein). Punten op de randen van de
+    twee eindvlakken die in een foto op de rand van het silhouet van het model vallen, moeten op de gemeten rand
+    liggen: kleinste kwadraten (robuust) op de afstand tot de rand, met de vrije zijden en stralen als onbekenden. Een
+    zijde uit een vlak (op een paar honderdste) blijft liggen."""
+    from dataclasses import replace
+
+    import cv2
+    from scipy.optimize import least_squares
+
+    from .calib import project
+    from .freeform import _sample_image, signed_distance, silhouette
+    from .masks import ViewMasks
+    free_lines = [k for k, (ang, _) in enumerate(model.lines) if not model.from_plane[k] and _straight(ang) is not None]
+    free_radii = sorted(i for i in model.radii if i not in model.bends)  # een buitenbocht volgt zijn binnenbocht
+    if not free_lines and not free_radii:
+        return model
+    n_l = len(free_lines)
+    x0 = np.array([model.lines[k][1] for k in free_lines] + [model.radii[i] for i in free_radii], float)
+    fracs = np.linspace(0.025, 0.975, 20)  # langs elk stuk van de rand
+    # alleen de randen van de twee eindvlakken: daar loopt het silhouet van een prisma echt langs (een punt midden op
+    # een zijvlak dat schuin langs de rand van het silhouet loopt, ligt er net binnen en trekt een straal krom)
+    along = np.array([0.0, model.length])
+
+    def unpack(x):
+        lines = list(model.lines)
+        for k, c in zip(free_lines, x[:n_l]):
+            lines[k] = (lines[k][0], float(c))
+        radii = dict(model.radii)
+        for i, r in zip(free_radii, x[n_l:]):
+            radii[i] = abs(float(r))
+        return lines, concentric(np.array(profiel_uit_lijnen(lines, model.edges)), radii, model.bends)
+
+    def samples(x):
+        """De punten (matassenstelsel) en of ze op een gekoppelde buitenbocht liggen."""
+        lines, radii = unpack(x)
+        start, stukken = profiel_met_afrondingen(profiel_uit_lijnen(lines, model.edges), radii)
+        corners = [i for i in [*range(1, len(model.edges)), 0] for _ in range(2 if radii.get(i, 0.0) > 0 else 1)]
+        pts, tied, cur = [], [], start
+        for st, i in zip(stukken, corners):
+            if st[0] == "lijn":
+                a, b = np.array(cur), np.array(st[1])
+                pts += list(a + fracs[:, None] * (b - a))
+                tied += [False] * len(fracs)
+            else:
+                pts += _arc_at(cur, st[1], st[2], fracs)
+                tied += [i in model.bends] * len(fracs)
+            cur = st[-1]
+        P2 = np.array(pts, float)
+        P3 = model.o + P2[:, 0, None] * model.u + P2[:, 1, None] * model.v
+        P3 = (P3[None] + along[:, None, None] * model.d).reshape(-1, 3)
+        return (P3 - t_pf) @ R, np.tile(tied, len(along))
+
+    def select(x):
+        """Welke punten op de rand van het silhouet van het model vallen (bij x), boven de mat en dicht bij een rand, en
+        hun afstand tot die rand in het model zelf (een punt net binnen het silhouet, zoals bij een holle hoek waar
+        het silhouet langs het zijvlak loopt, hoort ook in de foto net binnen de rand te liggen)."""
+        lines, radii = unpack(x)
+        mesh = surface_mesh(replace(model, lines=lines, radii=radii))
+        mesh = Mesh((mesh.V - t_pf) @ R, mesh.F)
+        P0, tied0 = samples(x)
+        out = []
+        for j, (pose, m) in enumerate(views):
+            sil_mask = silhouette(mesh, pose, K, (m.fg.shape[1], m.fg.shape[0])).astype(np.uint8)
+            band = cv2.dilate(sil_mask - cv2.erode(sil_mask, np.ones((3, 3), np.uint8)), np.ones((3, 3), np.uint8))
+            uv, z = project(P0, pose, K)
+            x_, y_ = np.round(uv[:, 0]).astype(int), np.round(uv[:, 1]).astype(int)
+            inside = (z > 0) & (x_ >= 0) & (y_ >= 0) & (x_ < band.shape[1]) & (y_ < band.shape[0])
+            on = np.zeros(len(P0), bool)
+            on[inside] = band[y_[inside], x_[inside]] > 0
+            # niet bij de mat, en niet op een buitenbocht: die volgt uit de binnenbocht, en onder hem staat een
+            # schaduwwig
+            on &= (P0[:, 2] > 2.0) & (np.abs(sil.distance(j, P0)) < gate_px) & ~tied0
+            if on.sum() >= 5:
+                own = signed_distance(ViewMasks(fg=sil_mask > 0, bg=sil_mask == 0, valid=m.valid, edge_bg=sil_mask == 0))
+                out.append((j, on, _sample_image(own, uv[on])))
+        return out
+
+    x = x0
+    for _ in range(2):  # welke punten op de rand liggen, hangt van het profiel af: na de eerste fit opnieuw kiezen
+        sets = select(x)
+        if sum(int(on.sum()) for _, on, _ in sets) < 50:
+            return model
+
+        def residuals(x, sets=sets):
+            P, _ = samples(x)
+            return np.concatenate([sil.distance(j, P[on]) - own for j, on, own in sets])
+
+        sol = least_squares(residuals, x, loss="soft_l1", f_scale=0.5, diff_step=1e-4, max_nfev=80)
+        if not sol.success or np.any(np.abs(sol.x - x0) > max_change):
+            return model
+        x = sol.x
+    lines, radii = unpack(sol.x)
+    verts = np.array(profiel_uit_lijnen(lines, model.edges))
+    if _area(verts) <= 0 or _fitting_radii(verts, radii).keys() != radii.keys():
+        return model
+    shift = verts.min(axis=0)  # de randen weer op 0: de oorsprong schuift mee
+    lines = [(ang, c - float(np.array([math.cos(math.radians(ang)), math.sin(math.radians(ang))]) @ shift))
+             for ang, c in lines]
+    precise = [p or k in free_lines for k, p in enumerate(model.from_plane)]
+    out = replace(model, o=model.o + shift[0] * model.u + shift[1] * model.v, lines=lines, radii=radii,
+                  from_plane=precise, radii_precise=bool(free_radii) or model.radii_precise)
+    if log is not None:
+        names = line_names(out)
+        changes = [f"{names[k] or 'rand'} {model.lines[k][1]:.3f} → {sol.x[n]:.3f}" for n, k in enumerate(free_lines)]
+        changes += [f"R {model.radii[i]:.3f} → {radii[i]:.3f}" for i in sorted(model.radii)]
+        log(f"extrusiedeel: profiel op de silhouetten: {', '.join(changes)} ({len(sets)} foto's, "
+            f"{sum(int(on.sum()) for _, on, _ in sets)} punten)")
+    return out
+
+
+def concentric(verts: np.ndarray, radii: dict[int, float], bends: dict[int, int]) -> dict[int, float]:
+    """De stralen, met elke buitenbocht om het midden van zijn binnenbocht: de afstand van dat midden tot de zijden van
+    de buitenhoek (gemiddeld; bij gebogen plaat is dat binnenstraal + plaatdikte)."""
+    radii = dict(radii)
+    n = len(verts)
+    for j, i in bends.items():
+        if i in radii and j in radii:
+            c = _fillet_center(verts, i, radii[i])
+            radii[j] = 0.5 * (_line_dist(c, verts[j - 1], verts[j]) + _line_dist(c, verts[j], verts[(j + 1) % n]))
+    return radii
+
+
 def _fillet_center(verts: np.ndarray, i: int, r: float) -> np.ndarray:
     """Het midden van de afronding met straal r op hoekpunt i (zoals profiel_met_afrondingen het tekent)."""
     a = _unit(verts[i] - verts[i - 1])
@@ -676,8 +809,8 @@ def add_bend_radii(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
                     f"{bent} px voor, {sharp} px tegen")
             if bent >= 50 and bent > 2 * sharp:
                 note = (f"de buitenbocht (R {radii[j]:.2f}) ligt om het midden van de binnenbocht, zoals bij gebogen "
-                        "plaat; de foto's bevestigen hem, gemeten is hij niet")
-                model = replace(candidate, notes=candidate.notes + [note])
+                        "plaat (binnenstraal + plaatdikte); de foto's bevestigen hem")
+                model = replace(candidate, notes=candidate.notes + [note], bends={**model.bends, j: i})
             break
     return model
 
@@ -870,7 +1003,8 @@ def measure(model: Extruded, h: float, threshold: float = 0.8, imperial: bool = 
         new = do(name, pos, u95_extruded("plaats", pos, h, model.from_plane[k]))
         lines[k] = (ang, new if q in (0, 1) else -new)
     length = do("lengte", model.length, u95_extruded("plaats", model.length, h, all(model.cap_from_plane)))
-    radii = {i: do(f"R {k + 1}", r, u95_shape(" R", r, h), cands=radius_candidates(r))  # zoals een afronding in v0.18
+    radii = {i: do(f"R {k + 1}", r, (0.1 + 0.2 * h + 0.01 * r) if model.radii_precise else u95_shape(" R", r, h),
+                   cands=radius_candidates(r))  # uit de mesh: zoals een afronding in v0.18
              for k, (i, r) in enumerate(sorted(model.radii.items()))}
     holes = []
     for i, hole in enumerate(model.holes):
@@ -882,8 +1016,15 @@ def measure(model: Extruded, h: float, threshold: float = 0.8, imperial: bool = 
             for name, value, e in coords:
                 p = p + do(f"gat {i + 1} {name}", value, u95_extruded("plaats", abs(value), h)) * e
         holes.append(replace(hole, p=p, diameter=dia))
-    out = replace(model, lines=lines, length=length, holes=holes, radii=_fitting_radii(np.array(
-        profiel_uit_lijnen(lines, model.edges)), radii))
+    verts = np.array(profiel_uit_lijnen(lines, model.edges))
+    for j, i in sorted(model.bends.items()):  # een buitenbocht: om het midden van de binnenbocht
+        name = f"R {sorted(model.radii).index(j) + 1}"
+        r_tied = concentric(verts, radii, {j: i})[j]
+        s_in = next(s for s in snaps if s.name == f"R {sorted(model.radii).index(i) + 1}")
+        snaps = [s if s.name != name else replace(s, value=r_tied, snapped=s_in.snapped, reason=(
+            f"om het midden van de binnenbocht: binnenstraal + plaatdikte, {r_tied:g}")) for s in snaps]
+        radii[j] = r_tied
+    out = replace(model, lines=lines, length=length, holes=holes, radii=_fitting_radii(verts, radii))
     if _area(np.array(out.vertices())) <= 0 or abs(_area(np.array(out.vertices())) / _area(np.array(model.vertices()))
                                                    - 1.0) > 0.2:
         return model, snaps  # snappen zou het profiel omklappen: het ongesnapte model
