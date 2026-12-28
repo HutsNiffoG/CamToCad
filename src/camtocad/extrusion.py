@@ -52,6 +52,10 @@ class Hole:
     diameter: float
     name: str = ""
     precise: bool = False  # diameter en plaats op de silhouetten gefit (anders uit de mesh)
+    # een dwarsgat door een cilinder (v0.25, een draaideel): de straal en de richting van die cilinder, waarvan de as door
+    # p gaat; de randen zijn dan zadelvormig (0: door een vlakke wand, met randen op t0 en t1)
+    shaft_r: float = 0.0
+    shaft_a: np.ndarray | None = None
 
 
 @dataclass
@@ -550,58 +554,85 @@ def _explained(model: Extruded, V: np.ndarray, W: np.ndarray, measured: np.ndarr
     return float((wm * on).sum() / max(wm.sum(), 1e-12)), on
 
 
-def refine_holes(model: Extruded, sil, gate_px: float = 3.0, max_change: float = 1.0, log=None) -> Extruded:
-    """De diameter en de plaats van de gaten op de silhouetten. Door een doorgaand gat zie je wat erachter ligt; is
-    dat de mat, dan ligt in de foto een rand om het stuk dat door beide randcirkels heen te zien is: de doorsnede van
-    de twee geprojecteerde cirkels (twee ellipsen). Langs die doorsnede moet de gemeten afstand tot de rand 0 zijn:
-    kleinste kwadraten (robuust) op de straal en de plaats van de as. Alleen punten die al dicht bij een rand liggen
-    (zie je door het gat het onderdeel zelf, dan is daar geen rand). De mesh zelf maakt een gat te klein: ~0,25 mm."""
+def _hole_frame(h: Hole) -> tuple[np.ndarray, np.ndarray]:
+    """Twee richtingen loodrecht op de as van een gat; bij een dwarsgat de eerste langs de as van de cilinder."""
+    from .primitives import _basis
+    if h.shaft_r > 0:
+        e1 = _unit(h.shaft_a - float(h.shaft_a @ h.a) * h.a)
+        return e1, np.cross(h.a, e1)
+    return _basis(h.a)
+
+
+def hole_rims(h: Hole, R: np.ndarray, t_pf: np.ndarray, n: int = 72) -> tuple[np.ndarray, np.ndarray]:
+    """De twee randen van een doorgaand gat, in het matassenstelsel: bij een vlakke wand de cirkels op t0 en t1 langs
+    de as; bij een dwarsgat door een cilinder (v0.25) de twee zadelvormige randen waar het gat de cilinder snijdt (een
+    punt op straal r onder hoek θ ligt r · sin θ naast de as van de cilinder, dus ±√(R² − (r sin θ)²) langs het gat)."""
+    e1, e2 = _hole_frame(h)
+    th = np.linspace(0.0, 2 * np.pi, n, endpoint=False)
+    r = h.diameter / 2
+    ring = np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
+    if h.shaft_r > 0:
+        s_ = np.sqrt(np.clip(h.shaft_r ** 2 - (r * np.sin(th)) ** 2, 0.0, None))[:, None]
+        rims = (h.p + r * ring + s_ * h.a, h.p + r * ring - s_ * h.a)
+    else:
+        rims = (h.p + h.t0 * h.a + r * ring, h.p + h.t1 * h.a + r * ring)
+    return tuple((P - t_pf) @ R for P in rims)
+
+
+def refine_hole(h: Hole, sil, gate_px: float = 3.0, max_change: float = 1.0) -> tuple[Hole, int] | None:
+    """De diameter en de plaats van één gat op de silhouetten (zie refine_holes); een dwarsgat blijft door de as van
+    zijn cilinder gaan. Geeft (het gat, het aantal foto's) of None."""
     from dataclasses import replace
 
     from scipy.optimize import least_squares
 
     from .calib import project
-    from .primitives import _basis
     from .turning import _inside_convex
-    th = np.linspace(0.0, 2 * np.pi, 72, endpoint=False)
+    e1, e2 = _hole_frame(h)
+    radial = h.shaft_r > 0
+
+    def hole_at(x):
+        return replace(h, p=h.p + x[0] * e1 + (0.0 if radial else x[1]) * e2, diameter=2 * abs(float(x[-1])))
+
+    x0 = np.array([0.0, h.diameter / 2] if radial else [0.0, 0.0, h.diameter / 2])
+    R0, R1 = hole_rims(hole_at(x0), sil.R, sil.t_pf)
+    sets = []  # per foto de punten van elke rand die binnen de andere vallen, dicht bij een rand
+    for j, pose in enumerate(sil.poses):
+        uv0, z0 = project(R0, pose, sil.K)
+        uv1, z1 = project(R1, pose, sil.K)
+        if not (np.all(z0 > 0) and np.all(z1 > 0)):
+            continue
+        m0 = _inside_convex(uv0, uv1) & (np.abs(sil.distance(j, R0)) < gate_px)
+        m1 = _inside_convex(uv1, uv0) & (np.abs(sil.distance(j, R1)) < gate_px)
+        if m0.sum() + m1.sum() >= 8:
+            sets.append((j, m0, m1))
+    if sum(int(m0.sum() + m1.sum()) for _, m0, m1 in sets) < 40:
+        return None
+
+    def residuals(x):
+        R0, R1 = hole_rims(hole_at(x), sil.R, sil.t_pf)
+        return np.concatenate([np.concatenate([sil.distance(j, R0[m0]), sil.distance(j, R1[m1])])
+                               for j, m0, m1 in sets])
+
+    sol = least_squares(residuals, x0, loss="soft_l1", f_scale=0.5, max_nfev=60)
+    if not sol.success or np.any(np.abs(sol.x - x0) > max_change):
+        return None
+    return replace(hole_at(sol.x), precise=True), len(sets)
+
+
+def refine_holes(model: Extruded, sil, gate_px: float = 3.0, max_change: float = 1.0, log=None) -> Extruded:
+    """De diameter en de plaats van de gaten op de silhouetten. Door een doorgaand gat zie je wat erachter ligt; is
+    dat de mat, dan ligt in de foto een rand om het stuk dat door beide randen heen te zien is: de doorsnede van de
+    twee geprojecteerde randen (twee ellipsen). Langs die doorsnede moet de gemeten afstand tot de rand 0 zijn:
+    kleinste kwadraten (robuust) op de straal en de plaats van de as. Alleen punten die al dicht bij een rand liggen
+    (zie je door het gat het onderdeel zelf, dan is daar geen rand). De mesh zelf maakt een gat te klein: ~0,25 mm."""
+    from dataclasses import replace
     holes, moved = [], []
     for h in model.holes:
-        p, a = sil.to_mat(h.p, h.a)
-        e1, e2 = _basis(a)
-        ring = np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
-
-        def rims(x, p=p, a=a, e1=e1, e2=e2, ring=ring, h=h):
-            c = p + x[0] * e1 + x[1] * e2
-            return c + h.t0 * a + x[2] * ring, c + h.t1 * a + x[2] * ring
-
-        x0 = np.array([0.0, 0.0, h.diameter / 2])
-        R0, R1 = rims(x0)
-        sets = []  # per foto de punten van elke randcirkel die binnen de andere vallen, dicht bij een rand
-        for j, pose in enumerate(sil.poses):
-            uv0, z0 = project(R0, pose, sil.K)
-            uv1, z1 = project(R1, pose, sil.K)
-            if not (np.all(z0 > 0) and np.all(z1 > 0)):
-                continue
-            m0 = _inside_convex(uv0, uv1) & (np.abs(sil.distance(j, R0)) < gate_px)
-            m1 = _inside_convex(uv1, uv0) & (np.abs(sil.distance(j, R1)) < gate_px)
-            if m0.sum() + m1.sum() >= 8:
-                sets.append((j, m0, m1))
-        if sum(int(m0.sum() + m1.sum()) for _, m0, m1 in sets) < 40:
-            holes.append(h)
-            continue
-
-        def residuals(x, sets=sets, rims=rims):
-            R0, R1 = rims(x)
-            return np.concatenate([np.concatenate([sil.distance(j, R0[m0]), sil.distance(j, R1[m1])])
-                                   for j, m0, m1 in sets])
-
-        sol = least_squares(residuals, x0, loss="soft_l1", f_scale=0.5, max_nfev=60)
-        if not sol.success or np.any(np.abs(sol.x - x0) > max_change):
-            holes.append(h)
-            continue
-        p_new, _ = sil.to_part(p + sol.x[0] * e1 + sol.x[1] * e2, a)
-        holes.append(replace(h, p=p_new, diameter=2 * float(sol.x[2]), precise=True))
-        moved.append(f"{h.name} Ø {h.diameter:.3f} → {2 * sol.x[2]:.3f} ({len(sets)} foto's)")
+        res = refine_hole(h, sil, gate_px, max_change)
+        holes.append(res[0] if res else h)
+        if res:
+            moved.append(f"{h.name} Ø {h.diameter:.3f} → {res[0].diameter:.3f} ({res[1]} foto's)")
     if log is not None and moved:
         log("extrusiedeel: gaten op de silhouetten: " + ", ".join(moved))
     return replace(model, holes=holes)
@@ -818,6 +849,71 @@ def add_bend_radii(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
 MISSED_MIN_IOU = 0.5  # zo goed moet het voorspelde doorkijkje van een toegevoegd gat de mat in de foto's overlappen
 
 
+def see_through_point(blobs, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Waar de foto's door het model heen kijken: het punt het dichtst bij de kijkstralen door het midden van de
+    stukken mat, en de gemiddelde kijkrichting (beide in het assenstelsel van het onderdeel)."""
+    A3, b3, look = np.zeros((3, 3)), np.zeros(3), np.zeros(3)
+    for j, _, c in blobs:
+        pose = views[j][0]
+        ray = _unit(pose.R.T @ np.linalg.solve(K, [c[0], c[1], 1.0]))
+        Pm = np.eye(3) - np.outer(ray, ray)
+        A3 += Pm
+        b3 += Pm @ pose.center
+        look += ray if ray @ look >= 0 else -ray
+    return R @ np.linalg.lstsq(A3, b3, rcond=None)[0] + t_pf, _unit(R @ look)
+
+
+def best_lens(blobs, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, hole_at, r_max: float,
+              dims: int = 2) -> tuple[float, np.ndarray, float]:
+    """De plaats (`dims` verschuivingen) en de straal waarbij het doorkijkje van een gat (`hole_at(verschuiving,
+    straal)`: de doorsnede van zijn twee geprojecteerde randen) de stukken mat in de foto's het best overlapt (IoU):
+    grof (om de mm, de straal om de halve mm) en dan fijner. Geeft (IoU, verschuiving, straal)."""
+    import itertools
+
+    import cv2
+
+    from .calib import project
+    crops = []
+    for j, blob, _ in blobs:
+        ys, xs = np.nonzero(blob)
+        x0, y0 = max(int(xs.min()) - 60, 0), max(int(ys.min()) - 60, 0)
+        crops.append((views[j][0], x0, y0, blob[y0:int(ys.max()) + 61, x0:int(xs.max()) + 61]))
+
+    def score(off, r):
+        rims = hole_rims(hole_at(off, r), R, t_pf)
+        ious = []
+        for pose, x0, y0, b in crops:
+            masks = []
+            for rim in rims:
+                uv, z = project(rim, pose, K)
+                if not np.all(z > 0):
+                    return 0.0
+                img = np.zeros(b.shape, np.uint8)
+                cv2.fillConvexPoly(img, np.round((uv - [x0, y0]) * 16).astype(np.int32), 1, cv2.LINE_8, 4)
+                masks.append(img.astype(bool))
+            lens = masks[0] & masks[1]
+            union = np.count_nonzero(lens | b)
+            ious.append(np.count_nonzero(lens & b) / union if union else 0.0)
+        return float(np.mean(ious))
+
+    best = (0.0, np.zeros(2), 1.5)
+    grids = [(np.arange(-4.0, 4.01, 1.0), np.arange(1.0, r_max + 1e-9, 0.5))]
+    for step_o, step_r in ((None, None), (0.25, 0.125), (0.05, 0.025)):  # grof, dan fijner rond het beste
+        if step_o is not None:
+            grids = [(best[1][:, None] + step_o * np.arange(-4, 5), best[2] + step_r * np.arange(-4, 5))]
+        offs, radii = grids[0]
+        axes = [offs[0] if offs.ndim > 1 else offs, offs[1] if offs.ndim > 1 else offs][:dims]
+        for r in radii:
+            if r <= 0.5:
+                continue
+            for o in itertools.product(*axes):
+                off = np.array(list(o) + [0.0] * (2 - dims))
+                sc = score(off, r)
+                if sc > best[0]:
+                    best = (sc, off, float(r))
+    return best
+
+
 def add_missed_hole(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, sil,
                     log=None) -> Extruded:
     """Een gat dat de vrije vorm niet herkende (v0.22): zien de foto's door het model heen de mat (in minstens twee
@@ -825,25 +921,15 @@ def add_missed_hole(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: 
     door het midden van die stukken. Het gat gaat door de dunste wand op die plek (langs een as van het profiel, of
     langs de extrusie). De diameter en de plaats: eerst grof gezocht, zo dat het doorkijkje dat het gat voorspelt (de
     doorsnede van zijn twee geprojecteerde randcirkels) die stukken mat zo goed mogelijk overlapt (IoU), dan op de
-    silhouetten gefit (`refine_holes`). Alleen als het doorkijkje dan genoeg overlapt (IoU 0,5)."""
+    silhouetten gefit (`refine_hole`). Alleen als het doorkijkje dan genoeg overlapt (IoU 0,5)."""
     from dataclasses import replace
 
-    import cv2
-
-    from .calib import project
     from .freeform import see_through_blobs
-    from .primitives import _basis
-    blobs = see_through_blobs(Mesh((surface_mesh(model).V - t_pf) @ R, surface_mesh(model).F), views, K)
+    mesh = surface_mesh(model)
+    blobs = see_through_blobs(Mesh((mesh.V - t_pf) @ R, mesh.F), views, K)
     if len(blobs) < 2:
         return model
-    A3, b3 = np.zeros((3, 3)), np.zeros(3)
-    for j, _, c in blobs:
-        pose = views[j][0]
-        ray = pose.R.T @ np.linalg.solve(K, [c[0], c[1], 1.0])
-        Pm = np.eye(3) - np.outer(ray, ray) / float(ray @ ray)
-        A3 += Pm
-        b3 += Pm @ pose.center
-    X = R @ np.linalg.lstsq(A3, b3, rcond=None)[0] + t_pf  # in het assenstelsel van het onderdeel
+    X, _ = see_through_point(blobs, views, K, R, t_pf)
     q = X - model.o
     p2, T = np.array([q @ model.u, q @ model.v]), float(q @ model.d)
     poly = outline(model)
@@ -860,59 +946,20 @@ def add_missed_hole(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: 
     if room < 2.0:
         return model
     perp = [e for e in (model.u, model.v, model.d) if abs(float(e @ a)) < 0.5]
-    a_m = R.T @ a
-    e1, e2 = _basis(a_m)
-    th = np.linspace(0.0, 2 * np.pi, 72, endpoint=False)
-    ring = np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
-    crops = []
-    for j, blob, _ in blobs:
-        ys, xs = np.nonzero(blob)
-        x0, y0 = max(int(xs.min()) - 60, 0), max(int(ys.min()) - 60, 0)
-        crops.append((views[j][0], x0, y0, blob[y0:int(ys.max()) + 61, x0:int(xs.max()) + 61]))
 
-    def score(off, r):
-        c = R.T @ (X + off[0] * perp[0] + off[1] * perp[1] - t_pf)
-        ious = []
-        for pose, x0, y0, b in crops:
-            masks = []
-            for sk in (s0, s1):
-                uv, z = project(c + sk * a_m + r * ring, pose, K)
-                if not np.all(z > 0):
-                    return 0.0
-                img = np.zeros(b.shape, np.uint8)
-                cv2.fillConvexPoly(img, np.round((uv - [x0, y0]) * 16).astype(np.int32), 1, cv2.LINE_8, 4)
-                masks.append(img.astype(bool))
-            lens = masks[0] & masks[1]
-            union = np.count_nonzero(lens | b)
-            ious.append(np.count_nonzero(lens & b) / union if union else 0.0)
-        return float(np.mean(ious))
+    def hole_at(off, r):
+        return Hole(p=X + off[0] * perp[0] + off[1] * perp[1], a=a.copy(), t0=s0, t1=s1, diameter=2 * r,
+                    name=f"gat (toegevoegd) {len(model.holes) + 1}")
 
-    best = (0.0, np.zeros(2), 1.5)
-    r_max = min(15.0, 0.5 * room - 0.5)
-    for r in np.arange(1.0, r_max + 1e-9, 0.5):  # grof: om de mm, de straal om de halve mm
-        for dx in np.arange(-4.0, 4.01, 1.0):
-            for dy in np.arange(-4.0, 4.01, 1.0):
-                sc = score((dx, dy), r)
-                if sc > best[0]:
-                    best = (sc, np.array([dx, dy]), r)
-    for step_o, step_r in ((0.25, 0.125), (0.05, 0.025)):  # fijner, rond het beste
-        _, off0, r0 = best
-        for r in r0 + step_r * np.arange(-4, 5):
-            for dx in off0[0] + step_o * np.arange(-4, 5):
-                for dy in off0[1] + step_o * np.arange(-4, 5):
-                    sc = score((dx, dy), r)
-                    if r > 0.5 and sc > best[0]:
-                        best = (sc, np.array([dx, dy]), r)
-    sc, off, r = best
+    sc, off, r = best_lens(blobs, views, K, R, t_pf, hole_at, min(15.0, 0.5 * room - 0.5))
     if sc < MISSED_MIN_IOU:
         if log is not None:
             log(f"extrusiedeel: geen gat gevonden waar de foto's door het model heen kijken (beste IoU {sc:.2f})")
         return model
-    name = f"gat (toegevoegd) {len(model.holes) + 1}"
-    hole = Hole(p=X + off[0] * perp[0] + off[1] * perp[1], a=a.copy(), t0=s0, t1=s1, diameter=2 * r, name=name)
-    fitted = refine_holes(replace(model, holes=[hole]), sil).holes[0]
-    if fitted.precise:
-        hole = fitted
+    hole = hole_at(off, r)
+    fitted = refine_hole(hole, sil)
+    if fitted:
+        hole = fitted[0]
     if log is not None:
         log(f"extrusiedeel: gat toegevoegd waar de foto's door het model heen kijken: Ø {hole.diameter:.3f} door een "
             f"wand van {thick:.1f} mm (doorkijkje IoU {sc:.2f} in {len(blobs)} foto's"

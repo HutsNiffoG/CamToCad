@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 import pytest
-from sdfmesh import box, cylinder, sdf_mesh
+from sdfmesh import box, cylinder, exact_views, sdf_mesh
 
 from camtocad import extrusion, primitives
 
@@ -83,27 +83,6 @@ def test_the_profile_from_lines():
     P = extrusion.profiel_uit_lijnen(lijnen, [0, 1, 2, 3, 4])
     assert np.allclose(P, [(0, 0), (30, 0), (30, 15), (25, 20), (0, 20)], atol=1e-9)
 
-
-
-def exact_views(solid, target=(30, 20, 15), elevations=(25.0, 40.0), step=20.0):
-    """Foto's met exacte maskers (het silhouet van het solid) rondom, op twee hoogtes; de mat op z = 0 en het
-    assenstelsel van het onderdeel = dat van de mat."""
-    from camtocad import freeform
-    from camtocad.calib import Pose
-    from camtocad.masks import ViewMasks
-    from camtocad.render import look_at, tessellate
-    V, F = tessellate(solid, 0.01, 0.05)
-    mesh = freeform.Mesh(V, F)
-    K = np.array([[900.0, 0.0, 400.0], [0.0, 900.0, 300.0], [0.0, 0.0, 1.0]])
-    views = []
-    for el in elevations:
-        for az in np.arange(0.0, 360.0, step):
-            e, a = math.radians(el), math.radians(az)
-            c = np.array(target) + 250 * np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
-            R, t = look_at(c, target)
-            fg = freeform.silhouette(mesh, Pose(f"{el:.0f}_{az:.0f}", R, t), K, (800, 600))
-            views.append((Pose(f"{el:.0f}_{az:.0f}", R, t), ViewMasks(fg=fg, bg=~fg, valid=np.ones_like(fg), edge_bg=~fg)))
-    return views, K
 
 
 def test_a_missed_hole_is_added():

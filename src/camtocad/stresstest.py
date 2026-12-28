@@ -145,6 +145,13 @@ def lying_shaft():
     return c1.union(c2).union(c3).translate((-37.5, 0, 15))
 
 
+def shaft_cross_hole():
+    """De liggende as met een dwarsgat (v0.25): Ø 5 rechtop door de Ø 20-trap, halverwege die trap."""
+    import cadquery as cq
+    hole = cq.Workplane("XY").center(20, 0).circle(2.5).extrude(40).translate((0, 0, -20))
+    return lying_shaft().translate((37.5, 0, -15)).cut(hole).translate((-37.5, 0, 15))
+
+
 def upright_turned():
     """Staand draaideel: voet Ø30 x 8, daarop een pen Ø16 tot 30 mm hoog, bovenaan een faas van 2 mm onder 45°."""
     import cadquery as cq
@@ -224,6 +231,11 @@ OBJECTS = {
                                                               "afstand": [10.0, 25.0, 40.0, 75.0], "dikte": [10.0]}),
                                      draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0]},
                                      **{"totale lengte": 75.0})),
+    "as_dwarsgat": (shaft_cross_hole, dict(_free(75.0, 30.0, 30.0, {"Ø": [5.0, 14.0, 20.0, 30.0],
+                                                                  "afstand": [10.0, 25.0, 40.0, 75.0], "dikte": [10.0]}),
+                                           draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0],
+                                                  "dwarsgat Ø": [5.0], "dwarsgat plaats": [20.0, 55.0]},
+                                           **{"totale lengte": 75.0})),
     "draai_staand": (upright_turned, dict(_free(30.0, 30.0, 30.0, {"Ø": [16.0, 30.0], "afstand": [8.0, 30.0]}),
                                           draai={"diameter": [16.0, 30.0], "lengte": [8.0, 22.0], "faas": [2.0]},
                                           **{"totale lengte": 30.0})),
@@ -337,6 +349,7 @@ SCENARIOS = {
     "draai_staand": dict(BASE, object="draai_staand", vorm="vrij", texture=(0.35, 2.0)),
     # zonder textuur (v0.20): geen stereo, dus het profiel rechtstreeks op de silhouetten
     "draai_glad_as": dict(BASE, object="as_liggend", vorm="vrij"),
+    "draai_dwarsgat": dict(BASE, object="as_dwarsgat", vorm="vrij", texture=(0.35, 2.0)),  # v0.25: met een dwarsgat
     "draai_glad_staand": dict(BASE, object="draai_staand", vorm="vrij"),
 }
 # kleurscenario's die ook als grijsbeelden draaien (controle: wat geeft kleur extra, V8)
@@ -610,6 +623,8 @@ def truth_of(name: str, value: float, t: dict) -> float | None:
         return c if abs(c - value) < 1.5 else None
     if "draai" in t and turning.NAME_RE.match(name):  # een maat van een draaideel (v0.19)
         what = "faas" if name.startswith("faas") else name.split()[0]
+        if name.startswith("dwarsgat"):  # (v0.25) 'dwarsgat 1 Ø', 'dwarsgat 1 plaats'
+            what = "dwarsgat " + name.split()[-1]
         options = t["draai"].get("diameter" if what == "boring" else what) or []
         if not options:
             return None

@@ -441,8 +441,8 @@ def prefer(mesh_a: Mesh, mesh_b: Mesh, views: list[tuple[Pose, ViewMasks]], K: n
     return va, vb
 
 
-def see_through_blobs(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
-                      min_px: int = 60) -> list[tuple[int, np.ndarray, np.ndarray]]:
+def see_through_blobs(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 1,
+                      min_px: int = 50) -> list[tuple[int, np.ndarray, np.ndarray]]:
     """Waar de foto's door de mesh heen de mat zien: per foto het grootste stuk zekere mat binnen het silhouet van de
     mesh, als het na `erode_px` px krimpen (langs de rand is dat afronding) nog minstens `min_px` px is. Een gat of
     uitsparing die het model mist. Per foto (nummer, het stuk als masker, het midden in px)."""
@@ -462,8 +462,8 @@ def see_through_blobs(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.nda
     return out
 
 
-def see_through(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 2,
-                min_px: int = 60) -> tuple[int, np.ndarray | None]:
+def see_through(mesh: Mesh, views: list[tuple[Pose, ViewMasks]], K: np.ndarray, erode_px: int = 1,
+                min_px: int = 50) -> tuple[int, np.ndarray | None]:
     """Zien de foto's door de mesh heen de mat (`see_through_blobs`)? Geeft het aantal foto's, en waar het ongeveer zit
     (mat-mm: het punt het dichtst bij de kijkstralen door het midden van het stuk in elke foto), of None."""
     rays = []

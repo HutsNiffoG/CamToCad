@@ -44,7 +44,7 @@ from .snapping import Snap, length_candidates, radius_candidates, snap
 
 # de namen van de maten van een draaideel (voor de stresstest)
 NAME_RE = re.compile(r"^(diameter \d+|lengte \d+|totale lengte|boring diameter|faas (begin|eind|grens \d+)"
-                     r"( lengte| diepte)?)$")
+                     r"( lengte| diepte)?|dwarsgat \d+ (Ø|plaats))$")
 COAXIAL_DEG = 2.0  # zo evenwijdig moeten de cilinders van één draaideel zijn
 COAXIAL_MM = 1.0  # en zo dicht bij elkaars as liggen
 MIN_COVERAGE_DEG = 180.0  # een cilinder 'rondom' (de onderkant van een liggende as ziet geen foto)
@@ -80,6 +80,7 @@ class Turned:
     unexplained: list[str] = field(default_factory=list)  # betrouwbare vormen die het model niet verklaart
     notes: list[str] = field(default_factory=list)
     source: str = "stereo"  # "stereo": uit de vormen in de mesh; "silhouetten": zonder stereo, op de silhouetten (v0.20)
+    cross_holes: list = field(default_factory=list)  # dwarsgaten (v0.25): extrusion.Hole, door de as
 
     @property
     def length(self) -> float:
@@ -830,6 +831,87 @@ def from_silhouettes(mesh: Mesh, sil: Silhouettes, log=None) -> tuple[list[Turne
     return out, why
 
 
+CROSS_DEG = 3.0  # een dwarsgat: zijn as binnen zoveel graden loodrecht op de as van het draaideel
+CROSS_MM = 1.0  # en binnen zoveel mm van die as
+
+
+def radius_at(model: Turned, t: float) -> float:
+    """De straal van de trap op plaats t langs de as."""
+    k = int(np.clip(np.searchsorted(model.stations, t) - 1, 0, len(model.diameters) - 1))
+    return model.diameters[k] / 2
+
+
+def add_cross_holes(model: Turned, shapes: list[Shape], views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, sil,
+                    log=None) -> Turned:
+    """Dwarsgaten (v0.25): een gat loodrecht op de as van het draaideel, dat door die as gaat (een gat voor een pen).
+    Eerst een herkende boring rondom die zo ligt (tot v0.24 gemeld als vorm die het model niet verklaarde); daarna, als
+    de foto's door het model heen de mat zien, daar het gat dat de vrije vorm miste (zoals bij een extrusiedeel,
+    v0.22): de richting de gemiddelde kijkrichting door die stukken mat (loodrecht op de as), de plaats waar die
+    kijkstralen de as het dichtst naderen, de diameter en de plaats langs de as eerst grof gezocht op de overlap van het
+    doorkijkje met de mat. Allebei daarna op de silhouetten gefit: de randen van een dwarsgat zijn zadelvormig (waar
+    het gat de cilinder van de trap snijdt). Geeft het model met de gaten."""
+    from dataclasses import replace
+
+    from .extrusion import Hole, best_lens, refine_hole, see_through_point
+    from .freeform import see_through_blobs
+    cos_t, sin_t = math.cos(math.radians(CROSS_DEG)), math.sin(math.radians(CROSS_DEG))
+    holes, used, found = list(model.cross_holes), list(model.used), []
+
+    def snap_dir(a):
+        a = _unit(a - float(a @ model.a) * model.a)
+        k = int(np.argmax(np.abs(a)))  # een gat heeft geen voorkeurskant: de grootste component positief
+        return np.eye(3)[k] if abs(a[k]) > cos_t else a * np.sign(a[k])
+
+    def cross_hole(t, a, r, name):
+        rad = radius_at(model, t)
+        return Hole(p=model.p + t * model.a, a=a, t0=-rad, t1=rad, diameter=2 * r, name=name, shaft_r=rad,
+                    shaft_a=model.a.copy())
+
+    for s in shapes:  # herkend: een boring rondom, loodrecht op de as en erdoorheen
+        if not (s.kind == "cilinder" and s.hole and s.reliable and s.coverage_deg >= 270.0
+                and abs(float(s.a @ model.a)) < sin_t):
+            continue
+        n = np.cross(model.a, s.a)  # de afstand tussen de twee assen, en waar ze elkaar het dichtst naderen
+        if abs(float((s.p - model.p) @ n)) / np.linalg.norm(n) > CROSS_MM:
+            continue
+        t = float(np.cross(s.p - model.p, s.a) @ n / (n @ n))
+        if not (model.stations[0] < t < model.stations[-1]):
+            continue
+        hole = cross_hole(t, snap_dir(s.a), s.r, s.name)
+        fitted = refine_hole(hole, sil)
+        holes.append(fitted[0] if fitted else hole)
+        used.append(s.name)
+        found.append(f"{s.name} Ø {2 * s.r:.3f} → {holes[-1].diameter:.3f}")
+    model = replace(model, cross_holes=holes, used=used,
+                    unexplained=[n for n in model.unexplained if n not in used])
+    mesh = surface_mesh(model)
+    blobs = see_through_blobs(Mesh((mesh.V - t_pf) @ R, mesh.F), views, K)
+    if len(blobs) >= 2:  # gemist: waar de foto's door het model heen kijken
+        X, look = see_through_point(blobs, views, K, R, t_pf)
+        a = snap_dir(look)
+        t = float((X - model.p) @ model.a)
+        if model.stations[0] + 1.0 < t < model.stations[-1] - 1.0:
+            name = f"dwarsgat (toegevoegd) {len(holes) + 1}"
+            sc, off, r = best_lens(blobs, views, K, R, t_pf, lambda off, r: cross_hole(t + off[0], a, r, name),
+                                   min(15.0, radius_at(model, t) - 0.5), dims=1)
+            if sc >= 0.5:
+                hole = cross_hole(t + off[0], a, r, name)
+                fitted = refine_hole(hole, sil)
+                hole = fitted[0] if fitted else hole
+                holes.append(hole)
+                found.append(f"toegevoegd waar de foto's door het model heen kijken: Ø {hole.diameter:.3f} "
+                             f"(doorkijkje IoU {sc:.2f} in {len(blobs)} foto's"
+                             + (", op de silhouetten gefit)" if hole.precise else ")"))
+                note = (f"dwarsgat {len(holes)} herkende de vrije vorm niet: toegevoegd waar de foto's door het model "
+                        "heen de mat zien")
+                model = replace(model, cross_holes=holes, notes=model.notes + [note])
+            elif log is not None:
+                log(f"draaideel: geen dwarsgat gevonden waar de foto's door het model heen kijken (beste IoU {sc:.2f})")
+    if log is not None and found:
+        log("draaideel: dwarsgat " + "; ".join(found))
+    return model
+
+
 def profile_distance(t: np.ndarray, rho: np.ndarray, pts: list[tuple[float, float]], closed: bool) -> np.ndarray:
     """Afstand van de punten (t, rho) tot de lijn van het profiel. Zonder boring telt het stuk langs de as niet (dat
     is geen oppervlak)."""
@@ -848,7 +930,12 @@ def profile_distance(t: np.ndarray, rho: np.ndarray, pts: list[tuple[float, floa
 
 
 def surface_mesh(model: Turned, n_theta: int = 96) -> Mesh:
-    """Het rondgedraaide profiel als gesloten mesh (assenstelsel van het onderdeel), naar buiten gericht."""
+    """Het rondgedraaide profiel als gesloten mesh (assenstelsel van het onderdeel), naar buiten gericht; met
+    dwarsgaten uit het solid."""
+    if model.cross_holes:
+        from .render import tessellate
+        V, F = tessellate(build(model), 0.02, 0.1)
+        return Mesh(V, F)
     pts = model.profile()
     P = np.asarray(pts + [pts[0]], float)  # gesloten: langs de as (zonder boring: lege driehoeken) of de boring
     e1, e2 = _basis(model.a)
@@ -923,9 +1010,19 @@ def measure(model: Turned, h: float, threshold: float = 0.8, imperial: bool = Fa
     bore = model.bore
     if bore > 0:
         bore = do("boring diameter", bore, u95_turned("diameter", bore, h) + 0.2, "diameter").value
+    cross = []
+    for k, hole in enumerate(model.cross_holes):  # (v0.25) de diameter, en waar het gat de as kruist
+        from dataclasses import replace as _replace
+
+        from .extrusion import u95_extruded
+        dia = do(f"dwarsgat {k + 1} Ø", hole.diameter, u95_extruded("gat", hole.diameter, h, hole.precise),
+                 "diameter").value
+        t = float((hole.p - model.p) @ model.a)
+        t_s = do(f"dwarsgat {k + 1} plaats", t, u95_turned("plaats", t, h), "plaats").value
+        cross.append(_replace(hole, p=model.p + t_s * model.a, diameter=dia))
     out = Turned(p=model.p, a=model.a, stations=stations, diameters=diam, chamfers=chamfers, bore=bore,
                  from_plane=model.from_plane, explained=model.explained, used=model.used,
-                 unexplained=model.unexplained, notes=model.notes, source=model.source)
+                 unexplained=model.unexplained, notes=model.notes, source=model.source, cross_holes=cross)
     if any(out.stations[i + 1] <= out.stations[i] for i in range(len(out.stations) - 1)):
         return model, snaps  # snappen zou grenzen laten samenvallen: het ongesnapte model
     return out, snaps
@@ -957,6 +1054,10 @@ def dimensions(model: Turned, snaps: list[Snap]) -> list[dict]:
     for s in snaps:
         if s.name.startswith(("faas", "boring")):
             out.append(row(s.name, s.measured, s.value, s.u95, s.snapped, s.reason))
+    for s in snaps:
+        if s.name.startswith("dwarsgat"):
+            where = "waar het gat de as kruist, vanaf de begin-kant: " if s.name.endswith("plaats") else ""
+            out.append(row(s.name, s.measured, s.value, s.u95, s.snapped, where + s.reason))
     return out
 
 
@@ -969,7 +1070,13 @@ def build(model: Turned):
     import cadquery as cq
     n = _basis(model.a)[0]
     plane = cq.Plane(origin=tuple(map(float, model.p)), xDir=tuple(map(float, model.a)), normal=tuple(map(float, n)))
-    return cq.Workplane(plane).polyline(model.profile()).close().revolve(360, (0, 0, 0), (1, 0, 0))
+    solid = cq.Workplane(plane).polyline(model.profile()).close().revolve(360, (0, 0, 0), (1, 0, 0))
+    for h in model.cross_holes:  # door de hele trap, en een halve mm verder
+        start = h.p + (h.t0 - 0.5) * h.a
+        cyl = cq.Solid.makeCylinder(h.diameter / 2, h.t1 - h.t0 + 1.0, cq.Vector(*map(float, start)),
+                                    cq.Vector(*map(float, h.a)))
+        solid = solid.cut(cq.Workplane().add(cyl))
+    return solid
 
 
 def _fmt(v: float) -> str:
@@ -1018,6 +1125,18 @@ def script(model: Turned, snaps: list[Snap], meta: dict | None = None) -> str:
                          f"{note(f'faas {where} lengte').replace('  #', ';', 1)}")
             fz.append(f"{i}: {var}")
     lines.append(f"boring = {_fmt(model.bore)}{note('boring diameter') or '  # doorgaande boring (0: geen)'}")
+    cuts = []
+    for k, hole in enumerate(model.cross_holes):  # dwarsgaten (v0.25): door de as, loodrecht erop
+        n_ = k + 1
+        t = float((hole.p - model.p) @ model.a)
+        lines.append(f"dwarsgat{n_}_d = {_fmt(hole.diameter)}{note(f'dwarsgat {n_} Ø')}")
+        lines.append(f"dwarsgat{n_}_plaats = {_fmt(t)}{note(f'dwarsgat {n_} plaats')}")
+        lines.append(f"dwarsgat{n_}_richting = (" + ", ".join(_fmt(v) for v in hole.a) + ")  # loodrecht op de as")
+        length = hole.t1 - hole.t0 + 1.0
+        cuts += [f"kruising = cq.Vector(*as_punt) + cq.Vector(*as_richting) * dwarsgat{n_}_plaats",
+                 (f"model = model.cut(cq.Workplane().add(cq.Solid.makeCylinder(dwarsgat{n_}_d / 2, {_fmt(length)}, "
+                  f"kruising - cq.Vector(*dwarsgat{n_}_richting) * {_fmt(length / 2)}, "
+                  f"cq.Vector(*dwarsgat{n_}_richting))))")]
     posities = "[0.0, " + "".join(f"grens{i}, " for i in range(1, len(model.stations) - 1)) + "lengte]"
     diameters = "[" + ", ".join(f"d{k + 1}" for k in range(m)) + "]"
     n = _basis(model.a)[0]
@@ -1038,6 +1157,7 @@ def script(model: Turned, snaps: list[Snap], meta: dict | None = None) -> str:
         f"profiel = profiel_punten({posities}, {diameters}, {{{', '.join(fz)}}}, boring)",
         "vlak = cq.Plane(origin=as_punt, xDir=as_richting, normal=loodrecht)",
         "model = cq.Workplane(vlak).polyline(profiel).close().revolve(360, (0, 0, 0), (1, 0, 0))",
+        *cuts,
         "",
         "",
         'if __name__ == "__main__":',

@@ -5,7 +5,7 @@ import math
 
 import numpy as np
 import pytest
-from sdfmesh import box, cylinder, sdf_mesh
+from sdfmesh import box, cylinder, exact_views, sdf_mesh
 
 from camtocad import primitives, turning
 
@@ -240,6 +240,43 @@ def test_a_profile_from_the_silhouettes_alone(upright_photos):
     assert first.diameters == pytest.approx([30.0, 16.0], abs=0.05)
     assert first.stations == pytest.approx([0.0, 8.0, 30.0], abs=0.1)
     assert first.chamfers == {2: (2.0, 2.0)} and first.source == "silhouetten"
+
+
+
+def test_a_cross_hole_where_the_photos_see_through():
+    """v0.25: een liggende as (Ø 20 x 40, kraag Ø 30 x 10, Ø 14 x 25) met een dwarsgat Ø 5 rechtop door de Ø 20-trap,
+    20 mm van de begin-kant, dat de vrije vorm niet herkende. Van bijna recht boven zien de foto's (exacte maskers)
+    erdoor de mat: daar komt het gat, door de as, met de diameter en de plaats op de silhouetten."""
+    pytest.importorskip("cadquery")
+    from camtocad import stresstest
+    views, K = exact_views(stresstest.shaft_cross_hole(), target=(0, 0, 15), elevations=(40.0, 80.0, 88.0))
+    model = turning.Turned(p=np.array([-37.5, 0.0, 15.0]), a=np.array([1.0, 0, 0]), stations=[0.0, 40.0, 50.0, 75.0],
+                           diameters=[20.0, 30.0, 14.0], from_plane=[True] * 4)
+    sil = turning.Silhouettes(views, K, np.eye(3), np.zeros(3))
+    out = turning.add_cross_holes(model, [], views, K, np.eye(3), np.zeros(3), sil)
+    (hole,) = out.cross_holes
+    assert abs(hole.a @ [0, 0, 1]) == pytest.approx(1.0) and hole.precise and out.notes
+    assert hole.diameter == pytest.approx(5.0, abs=0.15)
+    assert (hole.p - model.p) @ model.a == pytest.approx(20.0, abs=0.2) and hole.p[1:] == pytest.approx([0, 15])
+    snapped, snaps = turning.measure(out, h=0.5)
+    dims = {d["name"]: d for d in turning.dimensions(snapped, snaps)}
+    assert dims["dwarsgat 1 Ø"]["value"] == 5.0 and dims["dwarsgat 1 plaats"]["value"] == 20.0
+    truth = math.pi * (100 * 40 + 225 * 10 + 49 * 25)
+    assert turning.build(snapped).val().Volume() == pytest.approx(truth - math.pi * 6.25 * 20, rel=2e-3)
+    text = turning.script(snapped, snaps)
+    ns: dict = {}
+    exec(compile(text, "model.py", "exec"), ns)  # noqa: S102
+    assert ns["model"].val().Volume() == pytest.approx(turning.build(snapped).val().Volume(), rel=1e-6)
+    # herkende de vrije vorm de boring wel (iets ernaast: Ø 4,8, 1° scheef, 0,3 mm van de as), dan wordt die het gat
+    bore = primitives.Shape(kind="cilinder", idx=np.arange(3), area=300.0, rms=0.05, p=np.array([-17.2, 0.3, 15.0]),
+                            a=np.array([0.02, 0, 1]) / math.hypot(0.02, 1), r=2.4, hole=True, coverage_deg=360.0,
+                            name="boring 1")
+    model.unexplained = ["boring 1"]
+    out = turning.add_cross_holes(model, [bore], views, K, np.eye(3), np.zeros(3), sil)
+    (hole,) = out.cross_holes
+    assert hole.a == pytest.approx([0, 0, 1]) and hole.precise and not out.notes
+    assert out.used == ["boring 1"] and out.unexplained == []
+    assert hole.diameter == pytest.approx(5.0, abs=0.15) and (hole.p - model.p) @ model.a == pytest.approx(20, abs=0.2)
 
 
 @pytest.mark.slow

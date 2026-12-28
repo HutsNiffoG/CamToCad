@@ -216,6 +216,11 @@ def _profile_svg(turned: dict, width: int = 480, height: int = 300) -> str:
                       f"Ø{d:g}</text>")
         labels.append(f'<text x="{x0 + scale * tm:.1f}" y="{y0 + scale * d / 2 + 16:.1f}" text-anchor="middle" '
                       f'class="muted">{stations[k + 1] - stations[k]:g}</text>')
+    for h in turned.get("dwarsgaten", []):  # een dwarsgat: als cirkel waar het de as kruist
+        labels.append(f'<circle cx="{x0 + scale * h["plaats_mm"]:.1f}" cy="{y0:.1f}" r="{scale * h["diameter_mm"] / 2:.1f}" '
+                      'fill="none" stroke="currentColor" stroke-dasharray="3 2"/>')
+        labels.append(f'<text x="{x0 + scale * h["plaats_mm"]:.1f}" y="{y0 + 4:.1f}" text-anchor="middle" '
+                      f'class="muted">Ø{h["diameter_mm"]:g}</text>')
     return (f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="profiel van het draaideel" '
             'style="width:100%;height:auto;border:1px solid var(--line);border-radius:6px">'
             f'<line x1="10" y1="{y0}" x2="{width - 10}" y2="{y0}" stroke="currentColor" stroke-dasharray="6 4" '

@@ -38,8 +38,9 @@ FREE_FALLBACK_IOU = 0.93  # auto (v0.19): past het platte model niet, dan de vri
 TURN_IOU = 0.97  # draaideel (v0.19): het rondgedraaide model moet minstens zo goed op de silhouetten passen,
 TURN_IOU_SLACK = 0.01  # en hooguit zoveel minder goed dan de mesh zelf
 TURN_SIMPLER = 0.002  # v0.20: een profiel met minder trappen wint, tenzij het andere zoveel beter past
-SEE_THROUGH_VIEWS = 2  # v0.21: in zoveel foto's door het model heen mat (een stuk van minstens 60 px, na 2 px
-# krimpen): het model mist een gat. Het gat in de flens van de L-beugel: 113 en 183 px; de rand elders hooguit 14
+SEE_THROUGH_VIEWS = 2  # v0.21: in zoveel foto's door het model heen mat (een stuk van minstens 50 px, na 1 px
+# krimpen): het model mist een gat. Het gat in de flens van de L-beugel: 188 en 288 px, het dwarsgat Ø 5 door een as
+# Ø 20 (v0.25): 59-126 px in vier bovenaanzichten; de rand elders hooguit 38
 
 
 class ScanError(ValueError):
@@ -1125,6 +1126,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                           f"{np.median(ious):.3f})")
         if turned is None:
             log(f"geen draaideel: {turned_why}")
+        else:  # v0.25: dwarsgaten (herkend, of waar de foto's door het model heen kijken)
+            turned = turning.add_cross_holes(turned, shapes, views, cam.K, R, t_pf, sil, log=log)
         # extrusiedeel (v0.21, extrusion.py): een profiel uitgetrokken langs een as, met doorgaande gaten
         extruded, ext_iou = None, float("nan")
         if turned is None:
@@ -1286,7 +1289,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         text = (f"{len(model.diameters)} trap{'pen' if len(model.diameters) > 1 else ''}: {steps} mm "
                 f"(totale lengte {model.length:g} mm), {model.orientation()}"
                 + (f", {len(model.chamfers)} fa{'zen' if len(model.chamfers) > 1 else 'as'}" if model.chamfers else "")
-                + (f", boring Ø {model.bore:g}" if model.bore else ""))
+                + (f", boring Ø {model.bore:g}" if model.bore else "")
+                + "".join(f", dwarsgat Ø {h.diameter:g} op {float((h.p - model.p) @ model.a):g}" for h in model.cross_holes))
         how = (f"{100 * turned.explained:.0f}% van het gemeten oppervlak verklaard" if turned.source == "stereo"
                else f"op de silhouetten gefit (weinig textuur; {100 * turned.explained:.0f}% van de omtrek binnen 1 px "
                     f"van de rand)")
@@ -1304,6 +1308,9 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 "fazen": {str(i): [round(v, 4) for v in c] for i, c in model.chamfers.items()},
                 "boring_mm": round(model.bore, 4), "verklaard": round(turned.explained, 4), "silhouet_iou": round(iou, 4),
                 "bron": turned.source,
+                "dwarsgaten": [{"diameter_mm": round(h.diameter, 4), "plaats_mm": round(float((h.p - model.p) @ model.a), 4),
+                                "richting": [round(float(v), 6) for v in h.a], "op_silhouetten": h.precise}
+                               for h in model.cross_holes],
                 "vormen": turned.used, "niet_verklaard": turned.unexplained,
                 "profiel": [[round(t, 4), round(r, 4)] for t, r in model.profile()]}
         return data, tdims, new_files
