@@ -145,6 +145,15 @@ def lying_shaft():
     return c1.union(c2).union(c3).translate((-37.5, 0, 15))
 
 
+def shaft_chamfered():
+    """De liggende as met een faas van 1,5 mm onder 45° op beide buitenranden van de kraag (v0.27)."""
+    import cadquery as cq
+    c1 = cq.Workplane("YZ").circle(10).extrude(40)
+    c2 = cq.Workplane("YZ").workplane(offset=40).circle(15).extrude(10).edges().chamfer(1.5)
+    c3 = cq.Workplane("YZ").workplane(offset=50).circle(7).extrude(25)
+    return c1.union(c2).union(c3).translate((-37.5, 0, 15))
+
+
 def shaft_cross_hole():
     """De liggende as met een dwarsgat (v0.25): Ø 5 rechtop door de Ø 20-trap, halverwege die trap."""
     import cadquery as cq
@@ -236,6 +245,10 @@ OBJECTS = {
                                            draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0],
                                                   "dwarsgat Ø": [5.0], "dwarsgat plaats": [20.0, 55.0]},
                                            **{"totale lengte": 75.0})),
+    "as_faas": (shaft_chamfered, dict(_free(75.0, 30.0, 30.0, {"Ø": [14.0, 20.0, 30.0],
+                                                              "afstand": [10.0, 25.0, 40.0, 75.0], "dikte": [10.0]}),
+                                      draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0], "faas": [1.5]},
+                                      **{"totale lengte": 75.0})),
     "draai_staand": (upright_turned, dict(_free(30.0, 30.0, 30.0, {"Ø": [16.0, 30.0], "afstand": [8.0, 30.0]}),
                                           draai={"diameter": [16.0, 30.0], "lengte": [8.0, 22.0], "faas": [2.0]},
                                           **{"totale lengte": 30.0})),
@@ -350,6 +363,8 @@ SCENARIOS = {
     # zonder textuur (v0.20): geen stereo, dus het profiel rechtstreeks op de silhouetten
     "draai_glad_as": dict(BASE, object="as_liggend", vorm="vrij"),
     "draai_dwarsgat": dict(BASE, object="as_dwarsgat", vorm="vrij", texture=(0.35, 2.0)),  # v0.25: met een dwarsgat
+    "draai_faas": dict(BASE, object="as_faas", vorm="vrij", texture=(0.35, 2.0)),  # v0.27: fazen op de kraag
+    "draai_glad_faas": dict(BASE, object="as_faas", vorm="vrij"),
     "draai_glad_staand": dict(BASE, object="draai_staand", vorm="vrij"),
 }
 # kleurscenario's die ook als grijsbeelden draaien (controle: wat geeft kleur extra, V8)

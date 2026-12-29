@@ -290,22 +290,28 @@ def detect(mesh: Mesh, shapes: list[Shape], stereo: np.ndarray | None = None) ->
     if any(b[i + 1] - b[i] < 0.5 for i in range(len(b) - 1)):
         return None, "de grenzen langs de as liggen niet op volgorde"
 
-    # fazen aan de begin- en eindkant: tussen de kopse kant en het eind van de cilinder een rechte kegel
-    for i, st, sign in ((0, first, 1), (len(b) - 1, last, -1)):
+    # fazen: tussen een grensvlak en het eind van de grootste trap ernaast een rechte kegel. Aan de begin- en eindkant,
+    # en (v0.27) op de buitenhoek van een schouder met een vlak, dan ondieper dan de schouder hoog is
+    for i in range(len(b)):
+        if i in chamfers or (0 < i < len(b) - 1 and not from_plane[i]):
+            continue  # een kegel tussen twee trappen, of een grens zonder vlak
+        left = steps[i - 1]["r"] if i > 0 else 0.0
+        right = steps[i]["r"] if i < len(steps) else 0.0
+        st, sign = (steps[i], 1) if right > left else (steps[i - 1], -1)
+        floor = min(left, right)  # de straal van de kleine trap ernaast (aan een uiteinde 0)
         edge = st["lo"] if sign > 0 else st["hi"]
         gap = (edge - b[i]) * sign
         if gap < min_chamfer:
             continue
-        lo_t, hi_t = sorted((b[i], edge))
-        sel = measured & (t_all > lo_t + 0.2) & (t_all < hi_t) & (rho_all < st["r"] + 0.3) & (
-            rho_all > st["r"] - gap - 1.0)
+        dt = (t_all - b[i]) * sign  # vanaf het grensvlak, naar de trap toe (niet het vlak zelf)
+        sel = measured & (dt > 0.2) & (dt < gap) & (rho_all < st["r"] + 0.3) & (rho_all > max(floor, st["r"] - gap - 1.0))
         cone = _cone(t_all[sel], rho_all[sel], W[sel], min_chamfer)
         if cone is None or cone[2] > CONE_RMS_MM or cone[1] * sign <= 0.2:
             continue
         r_face = cone[0] + cone[1] * b[i]
         t_full = (st["r"] - cone[0]) / cone[1]
         length, depth = abs(t_full - b[i]), st["r"] - r_face
-        if length >= min_chamfer and depth >= min_chamfer and depth < st["r"]:
+        if length >= min_chamfer and depth >= min_chamfer and depth < st["r"] - floor:
             chamfers[i] = (float(length), float(depth))
 
     # een doorgaande boring op dezelfde as
@@ -532,13 +538,17 @@ def outline_fit(model: Turned, sil: Silhouettes, clip: float = 4.5) -> tuple[flo
     return float(np.sqrt(np.mean(d * d))), float(np.mean(np.abs(d) < 1.0))
 
 
-END_CHAMFERS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)  # fazen onder 45° die aan een uiteinde geprobeerd worden (mm)
+END_CHAMFERS = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0)  # fazen onder 45° die aan een uiteinde (v0.27: en op een schouder)
+# geprobeerd worden (mm)
+SHOULDER_GAIN = 0.5  # v0.27: een faas op een schouder moet de som minstens zo ver omlaag brengen. Daar verdwijnt een deel
+# van de omtrek achter de trap ernaast, en een faas met een verschoven grens past dan bijna even goed (de voet van een
+# staand draaideel zonder faas: 520 tegen 529); een echte faas van 1,5 mm op een kraag: 298 tegen 12 635
 
 
 def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_start: bool = False,
                     log=None) -> Turned:
     """De grenzen (schouders en uiteinden) op de silhouetten, één voor één. Elke trap is een convex stuk (een
-    cilinder, aan een uiteinde eventueel met een faas onder 45°); zijn projectie in een foto is de convexe omhullende
+    cilinder, eventueel met een faas onder 45° op een hoek); zijn projectie in een foto is de convexe omhullende
     van zijn geprojecteerde randcirkels, en de omtrek van het model is die van alle trappen samen (de twee trappen aan
     de grens schuiven mee, de rest ligt vast). Op die omtrek moet in elke foto de rand liggen: per kandidaat-grens (en
     faas) de som van de gemeten afstanden tot de rand in kwadraat (afgekapt op 4,5 px), langs de omtrek om de halve
@@ -549,6 +559,7 @@ def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_
     from .freeform import _sample_image
     p, a = sil.to_mat(model.p, model.a)
     ring = _ring(a)
+    lying = abs(float(a[2])) < 0.5
     st = list(model.stations)
     radii = [d / 2 for d in model.diameters]
     chamfers = dict(model.chamfers)
@@ -611,19 +622,31 @@ def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_
         # de andere grens van de grote en van de kleine trap
         t_big = st[i - 1] if sgn > 0 else st[i + 1]
         t_small = (st[i + 1] if sgn > 0 else st[i - 1]) if small > 0 else 0.0
-        sizes = [0.0] + ([c for c in END_CHAMFERS if c < 0.6 * big] if small == 0.0 else [])
-        if small == 0.0 and window < 2.0:  # een tweede ronde: alleen fazen dicht bij die uit de eerste
-            c0 = chamfers.get(i, (0.0, 0.0))[0]
+        # een faas op de hoek van de grote trap: aan een uiteinde, en (v0.27) op een schouder, ondieper dan die hoog is.
+        # Op een schouder alleen bij een liggend draaideel: daar kijken de foto's van opzij langs de hoek; bij een staand
+        # vult de omhullende de binnenhoek boven een voet op, en een faas op die voet is precies zo'n opvulling
+        sizes = [0.0] + [c for c in END_CHAMFERS if c < 0.6 * big and (small == 0.0 or (lying and c < big - small - 0.5))]
+        c0 = chamfers.get(i, (0.0, 0.0))[0]
+        if window < 2.0:  # een tweede ronde: alleen fazen dicht bij die uit de eerste
             sizes = [c for c in sizes if abs(c - c0) <= 0.5 + 1e-9]
+        # (v0.27) een schouder zonder faas: eerst de plaats zonder faas (het venster schuift tot het minimum erin ligt),
+        # dan de fazen in het venster daaromheen; anders vond een faas met een verschoven grens binnen het venster de
+        # rand van de trap net zo goed als de goede plaats erbuiten
+        shoulder = small > 0 and c0 == 0.0 and len(sizes) > 1
         t_new, ci = st[i], None
         fixed = others(i)
+
+        def span(t, i=i):
+            return (t - min(window, 0.45 * (t - st[i - 1])) if i > 0 else t - window,
+                    t + min(window, 0.45 * (st[i + 1] - t)) if i + 1 < len(st) else t + window)
+
+        first = [0.0] if shoulder else sizes
         for _ in range(4):  # ligt het minimum op de rand van het venster, dan het venster daarheen en opnieuw
-            lo = t_new - min(window, 0.45 * (t_new - st[i - 1])) if i > 0 else t_new - window
-            hi = t_new + min(window, 0.45 * (st[i + 1] - t_new)) if i + 1 < len(st) else t_new + window
+            lo, hi = span(t_new)
             grid = np.arange(lo + 0.3, hi - 0.3 + 1e-9, 0.2)
             if len(grid) < 3:
                 break
-            cost = cost_grid(grid, sizes, big, small, sgn, t_big, t_small, lo, hi, fixed, every=2)  # grof
+            cost = cost_grid(grid, first, big, small, sgn, t_big, t_small, lo, hi, fixed, every=2)  # grof
             if not np.any(cost > 0):
                 break
             ci, k = np.unravel_index(int(np.argmin(cost)), cost.shape)
@@ -632,8 +655,15 @@ def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_
                 break
         if ci is None:
             continue
-        lo = t_new - min(window, 0.45 * (t_new - st[i - 1])) if i > 0 else t_new - window
-        hi = t_new + min(window, 0.45 * (st[i + 1] - t_new)) if i + 1 < len(st) else t_new + window
+        lo, hi = span(t_new)
+        if shoulder:
+            grid = np.arange(lo + 0.3, hi - 0.3 + 1e-9, 0.2)
+            cost = cost_grid(grid, sizes, big, small, sgn, t_big, t_small, lo, hi, fixed, every=2)
+            ci, k = np.unravel_index(int(np.argmin(cost)), cost.shape)
+            if ci > 0 and cost[ci, k] > SHOULDER_GAIN * cost[0].min():
+                ci, k = 0, int(np.argmin(cost[0]))
+            t_new = float(grid[k])
+            lo, hi = span(t_new)
         for step in (0.05, 0.01):  # grof naar fijn
             grid = t_new + step * np.arange(-4, 5)
             cost_f = cost_grid(grid, [sizes[ci]], big, small, sgn, t_big, t_small, lo, hi, fixed)[0]
@@ -655,8 +685,8 @@ def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_
         precise[0] = True
     if log is not None and moved:
         log("draaideel: grenzen op de silhouetten " + ", ".join(f"{a_:.2f} → {b_:.2f}" for _, a_, b_ in moved)
-            + "".join(f"; faas {c[0]:g} mm aan {'het begin' if i == 0 else 'het eind'}"
-                      for i, c in chamfers.items()))
+            + "".join(f"; faas {c[0]:g} mm aan {'het begin' if i == 0 else 'het eind' if i == len(st) - 1 else f'grens {i}'}"
+                      for i, c in sorted(chamfers.items())))
     return Turned(p=p_new, a=model.a, stations=[x - t0 for x in st], diameters=model.diameters,
                   chamfers=chamfers, bore=model.bore, from_plane=precise, explained=model.explained,
                   used=model.used, unexplained=model.unexplained, notes=model.notes, source=model.source)
@@ -986,6 +1016,8 @@ def measure(model: Turned, h: float, threshold: float = 0.8, imperial: bool = Fa
             for k, d in enumerate(model.diameters)]
     stations = [0.0]
     last = len(model.stations) - 1
+    # op de silhouetten ruilen een faas aan een uiteinde en de plaats van dat uiteinde tegen elkaar af; op een schouder
+    # niet (v0.27: de rand van de dunne trap legt de grens vast; 0,5 mm faas meer of minder kostte 6x zoveel)
     traded = {i for i in (0, last) if model.source == "silhouetten" and i in model.chamfers}
     for i in range(1, len(model.stations)):
         precise = model.from_plane[0] and model.from_plane[i]
@@ -998,7 +1030,7 @@ def measure(model: Turned, h: float, threshold: float = 0.8, imperial: bool = Fa
     for i, (length, depth) in model.chamfers.items():
         where = "begin" if i == 0 else "eind" if i == len(model.stations) - 1 else f"grens {i}"
         angle = math.degrees(math.atan2(depth, length))
-        extra = CHAMFER_TRADEOFF_MM if model.source == "silhouetten" else 0.0
+        extra = CHAMFER_TRADEOFF_MM if i in traded else 0.0
         if abs(angle - 45.0) < 10.0:  # een faas onder 45°: één maat
             c = do(f"faas {where}", 0.5 * (length + depth), u95_turned("faas", 0.5 * (length + depth), h) + extra,
                    "faas").value

@@ -188,10 +188,10 @@ def _extrusion_svg(ext: dict, width: int = 480, height: int = 300) -> str:
 def _turned_fit_text(turned: dict) -> str:
     if turned.get("bron") == "silhouetten":
         return ("Het onderdeel had weinig textuur: het profiel is meteen op de silhouetten in de foto's gefit (de "
-                f"diameters, de as, de grenzen en de fazen aan de uiteinden). Van zijn omtrek ligt "
+                f"diameters, de as, de grenzen en de fazen, aan de uiteinden en op de schouders). Van zijn omtrek ligt "
                 f"{100 * turned['verklaard']:.0f}% binnen 1 px van de rand in de foto's, en het past met een "
-                f"silhouet-IoU van {turned['silhouet_iou']:.4f}. Een faas aan een uiteinde en de plaats van dat "
-                "uiteinde ruilen op de silhouetten tegen elkaar af; hun U95 is daarom ruimer.")
+                f"silhouet-IoU van {turned['silhouet_iou']:.4f}. Een faas en de plaats van zijn grens ruilen op de "
+                "silhouetten tegen elkaar af; hun U95 is daarom ruimer.")
     return (f"{100 * turned['verklaard']:.0f}% van het met stereo gemeten oppervlak ligt binnen 0,5 mm van het model; in "
             f"de foto's past het met een silhouet-IoU van {turned['silhouet_iou']:.4f}.")
 

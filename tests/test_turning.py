@@ -85,6 +85,31 @@ def test_an_upright_part_with_a_chamfer():
     assert snapped.diameters == [30.0, 16.0] and snapped.stations == [0.0, 8.0, 30.0]
 
 
+def test_chamfers_on_the_shoulders_of_a_collar():
+    """v0.27: de kraag van de liggende as met een faas van 1,5 mm onder 45° op beide buitenranden. De schouders blijven
+    op hun vlakken, de fazen komen op die grenzen (op de hoek van de kraag) en worden gesnapt op 1,5."""
+    pytest.importorskip("cadquery")
+
+    def fn(P):
+        rho = np.linalg.norm(P[..., 1:] - [20.0, 15.0], axis=-1)
+        collar = np.minimum.reduce([cylinder(P, (0, 20, 15), (1, 0, 0), 15.0, 30, 40),
+                                    (13.5 + (P[..., 0] - 30.0) - rho) / math.sqrt(2),
+                                    (13.5 + (40.0 - P[..., 0]) - rho) / math.sqrt(2)])
+        return np.maximum.reduce([cylinder(P, (0, 20, 15), (1, 0, 0), 7.0, 5, 35), collar,
+                                  cylinder(P, (0, 20, 15), (1, 0, 0), 10.0, 35, 80)])
+
+    _, _, model, why = detect(fn, (2, 2, -3), (83, 38, 33), hidden_below=8.0)
+    assert model is not None, why
+    assert model.stations == pytest.approx([0.0, 25.0, 35.0, 75.0], abs=0.15) and all(model.from_plane)
+    assert sorted(model.chamfers) == [1, 2], model.chamfers
+    assert all(c == pytest.approx((1.5, 1.5), abs=0.3) for c in model.chamfers.values()), model.chamfers
+    snapped, snaps = turning.measure(model, h=0.5)
+    assert snapped.chamfers == {1: (1.5, 1.5), 2: (1.5, 1.5)}
+    assert {"faas grens 1", "faas grens 2"} <= {s.name for s in snaps}
+    truth = math.pi * (7 ** 2 * 25 + 15 ** 2 * 10 + 10 ** 2 * 40) - 2 * 2 * math.pi * 14.5 * 1.5 ** 2 / 2
+    assert turning.build(snapped).val().Volume() == pytest.approx(truth, rel=1e-3)
+
+
 def test_a_plain_pin():
     _, _, model, why = detect(lambda P: cylinder(P, (0, 15, 6), (1, 0, 0), 6.0, 5, 45), (2, 6, -3), (48, 24, 15),
                               hidden_below=3.0)
@@ -154,12 +179,10 @@ def silhouettes(model, elevations=(35.0, 55.0, 70.0), per_ring=10, dist=260.0, f
     e1, e2 = primitives._basis(model.a)
     th = np.linspace(0.0, 2 * np.pi, 720, endpoint=False)
     ring = np.cos(th)[:, None] * e1 + np.sin(th)[:, None] * e2
-    pieces = []
-    for k, d in enumerate(model.diameters):
-        t0, t1, r = model.stations[k], model.stations[k + 1], d / 2
-        c0, c1 = model.chamfers.get(k, (0.0, 0.0))[0], model.chamfers.get(k + 1, (0.0, 0.0))[0]
-        rings = [(t0, r - c0), (t0 + c0, r), (t1 - c1, r), (t1, r - c1)]  # alleen fazen aan de uiteinden
-        pieces.append(np.concatenate([model.p + t * model.a + rr * ring for t, rr in rings]))
+    radii = [d / 2 for d in model.diameters]
+    pieces = [np.concatenate([model.p + t * model.a + rr * ring
+                              for t, rr in turning._step_rings(model.stations, radii, model.chamfers, k)])
+              for k in range(len(radii))]
     target = model.p + 0.5 * model.length * model.a
     K = np.array([[f, 0.0, size[0] / 2], [0.0, f, size[1] / 2], [0.0, 0.0, 1.0]])
     vv, uu = np.mgrid[0:size[1], 0:size[0]]
@@ -202,6 +225,21 @@ def test_stations_and_an_end_chamfer_on_the_silhouettes(upright_photos):
     assert model.diameters == pytest.approx([30.0, 16.0], abs=0.05)
     assert model.chamfers == {2: (2.0, 2.0)} and model.p == pytest.approx([0.0, 0.0, 0.0], abs=0.05)
     assert all(model.from_plane)  # op de silhouetten (en op de mat) even precies als uit een vlak
+
+
+def test_shoulder_chamfers_on_the_silhouettes():
+    """v0.27, zonder stereo: de fazen op de kraag van een liggende as (op de hoek van de kraag, niet op de dunnere trap
+    ernaast), vanuit grenzen die er 0,5 mm naast liggen en zonder fazen, op de omtrek in de foto's."""
+    truth = turning.Turned(p=np.array([-37.5, 0.0, 15.0]), a=np.array([1.0, 0.0, 0.0]), stations=[0.0, 40.0, 50.0, 75.0],
+                           diameters=[20.0, 30.0, 14.0], chamfers={1: (1.5, 1.5), 2: (1.5, 1.5)}, source="silhouetten")
+    sil = silhouettes(truth)
+    start = turning.Turned(p=truth.p, a=truth.a, stations=[0.0, 40.5, 49.5, 75.0], diameters=truth.diameters,
+                           source="silhouetten")
+    model = turning.refine_stations(start, sil)
+    model = turning.refine_on_silhouettes(model, sil, free_direction=True)
+    model = turning.refine_stations(model, sil, window=1.0)
+    assert model.stations == pytest.approx([0.0, 40.0, 50.0, 75.0], abs=0.1)
+    assert model.chamfers == {1: (1.5, 1.5), 2: (1.5, 1.5)}
 
 
 def test_the_simplest_profile():
