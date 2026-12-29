@@ -32,6 +32,7 @@ NAME_RE = re.compile(r"^([xyzuv] \d+|schuin \d+( hoek)?|lengte|gat \d+ Ø|R \d+)
 PARALLEL_DEG = 3.0  # een vlak langs de as: zijn normaal binnen zoveel graden loodrecht op de as; een eindvlak: evenwijdig
 CAP_MM = 1.5  # zo dicht bij het uiterste van de mesh langs de as moet een eindvlak liggen
 SAME_LINE_MM = 0.5  # vlakken met dezelfde richting en zo dicht bij elkaar liggen op één lijn van het profiel
+SNAP_MM = 0.25  # v0.26: een kort vlak dat over zijn eigen lengte minder dan dit van een as afwijkt, ligt erlangs
 SLICES = (0.2, 0.35, 0.5, 0.65, 0.8)  # doorsneden langs de as (deel van de lengte) om de cellen in te delen
 MIN_CELL_MM2 = 0.5
 EXPLAIN_MM = 0.5
@@ -327,11 +328,16 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
     if t1 - t0 < 2.0:
         return None, "te kort langs de as"
     # de lijnen van de vlakken langs de as, in (u, v)
-    lines = []  # [n (2,), c, oppervlak, namen]
+    lines = []  # [n (2,), c, oppervlak, namen, plaats uit het vlak]
     for s in sides:
         n2 = _unit(np.array([float(s.n @ u), float(s.n @ v)]))
         k = int(np.argmax(np.abs(n2)))
-        if abs(n2[k]) > cos_t:  # binnen 3° van u of v: precies daarlangs (rechte profielen blijven recht)
+        P2 = np.column_stack([V[s.idx] @ u, V[s.idx] @ v])
+        short = float(np.ptp(P2 @ [-n2[1], n2[0]])) * math.sqrt(max(0.0, 1.0 - n2[k] ** 2)) < SNAP_MM
+        precise = abs(n2[k]) > cos_t
+        if precise or short:  # binnen 3° van u of v: precies daarlangs (rechte profielen blijven recht). (v0.26) Ook
+            # een kort vlak dat er over zijn lengte minder dan SNAP_MM van afwijkt (de kopse kant van een 3 mm dik been,
+            # 3,4° scheef in de mesh), maar zijn plaats komt dan niet precies uit het vlak: die op de silhouetten
             n2 = np.sign(n2[k]) * np.eye(2)[k]
         c = float(n2 @ [s.c @ u, s.c @ v])  # door het midden van het vlak (een kanteling tot 3° telt dan niet)
         for ln in lines:
@@ -339,9 +345,10 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
                 ln[1] = (ln[1] * ln[2] + c * s.area) / (ln[2] + s.area)
                 ln[2] += s.area
                 ln[3].append(s.name)
+                ln[4] = ln[4] or precise
                 break
         else:
-            lines.append([n2, c, s.area, [s.name]])
+            lines.append([n2, c, s.area, [s.name], precise])
     # afrondingen langs de as (v0.23): een (deel)cilinder met de as langs d die twee lijnen raakt. Het midden van een
     # bolle ligt in het materiaal, op de straal van beide lijnen; van een holle erbuiten
     fillets = []  # (het scherpe hoekpunt Q, het midden, de straal, bol, naam)
@@ -359,7 +366,7 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
     lo = np.array([np.percentile(U, 0.1) - 1.0, np.percentile(Vv, 0.1) - 1.0])
     hi = np.array([np.percentile(U, 99.9) + 1.0, np.percentile(Vv, 99.9) + 1.0])
     cells = [np.array([[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]])]
-    for n2, c, _, _ in lines:
+    for n2, c, *_ in lines:
         new = []
         for cell in cells:
             for part in (_clip(cell, n2, c), _clip(cell, -n2, -c)):
@@ -385,6 +392,10 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
         return None, "het profiel is leeg"
     inside = _bridge(cells, inside, {k: float(np.mean(votes[owner == k])) for k in range(len(cells))})
     poly = _union([cells[k] for k in inside])
+    if poly is not None:  # (v0.26) geen punt midden op een rechte zijde: twee zijden op één lijn hebben geen snijpunt
+        a_, b_ = poly - np.roll(poly, 1, axis=0), np.roll(poly, -1, axis=0) - poly
+        turn = np.abs(a_[:, 0] * b_[:, 1] - a_[:, 1] * b_[:, 0])
+        poly = poly[turn > 0.01 * np.linalg.norm(a_, axis=1) * np.linalg.norm(b_, axis=1)]  # een knik van minstens ~0,6°
     if poly is None or len(poly) < 3:
         return None, "het profiel is niet één stuk zonder gat"
     # een zijde zonder vlak ligt op de rand van het vak (1 mm buiten de mesh): terug naar de rand van de mesh
@@ -406,7 +417,8 @@ def _try_axis(mesh, planes, shapes, d, V, W, measured, cos_t, sin_t):
                       if abs((an - ang + 180) % 360 - 180) < 0.01 and abs(cc - c) < 1e-4), None)
         if match is None:
             line_list.append((ang, c))
-            plane = any(float(ln[0] @ n2) > cos_t and abs(ln[1] - float(ln[0] @ origin2) - c) < 0.01 for ln in lines)
+            plane = any(ln[4] and float(ln[0] @ n2) > cos_t and abs(ln[1] - float(ln[0] @ origin2) - c) < 0.01
+                        for ln in lines)
             precise.append(plane)
             match = len(line_list) - 1
         edges.append(match)
@@ -659,6 +671,9 @@ def _arc_at(a, m, b, fracs) -> list[tuple[float, float]]:
     return [pts[min(999, max(0, round(f * 1000) - 1))] for f in fracs]
 
 
+PROFILE_ROUNDS = 8  # v0.26: tot de fit stilstaat (was 2)
+
+
 def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: np.ndarray, sil, gate_px: float = 3.0,
                    max_change: float = 1.5, log=None) -> Extruded:
     """Het profiel op de silhouetten (v0.24): de zijden die niet uit een gemeten vlak komen (de mesh rondt daar af,
@@ -675,7 +690,11 @@ def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
     from .freeform import _sample_image, signed_distance, silhouette
     from .masks import ViewMasks
     free_lines = [k for k, (ang, _) in enumerate(model.lines) if not model.from_plane[k] and _straight(ang) is not None]
-    free_radii = sorted(i for i in model.radii if i not in model.bends)  # een buitenbocht volgt zijn binnenbocht
+    # v0.26: bij gebogen plaat volgt de binnenbocht de buitenbocht (om hetzelfde midden), niet andersom. Een holle hoek
+    # is donker: het onderste deel van de binnenbocht lag in de foto's 1 px te ver naar buiten, en haar punten
+    # veranderen maar 0,2 px per mm straal; die van de buitenbocht 0,4-0,7 px per mm, zonder scheefheid
+    inner_of = {i: j for j, i in model.bends.items()}  # binnenbocht -> buitenbocht
+    free_radii = sorted(i for i in model.radii if i not in inner_of)
     if not free_lines and not free_radii:
         return model
     n_l = len(free_lines)
@@ -692,23 +711,34 @@ def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
         radii = dict(model.radii)
         for i, r in zip(free_radii, x[n_l:]):
             radii[i] = abs(float(r))
-        return lines, concentric(np.array(profiel_uit_lijnen(lines, model.edges)), radii, model.bends)
+        return lines, concentric(np.array(profiel_uit_lijnen(lines, model.edges)), radii, inner_of)
+
+    def pieces(x):
+        lines, radii = unpack(x)
+        return *profiel_met_afrondingen(profiel_uit_lijnen(lines, model.edges), radii), radii
+
+    start0, stukken0, _ = pieces(x0)
 
     def samples(x):
-        """De punten (matassenstelsel) en of ze op een gekoppelde buitenbocht liggen."""
-        lines, radii = unpack(x)
-        start, stukken = profiel_met_afrondingen(profiel_uit_lijnen(lines, model.edges), radii)
+        """De punten (matassenstelsel) en of ze op een gekoppelde binnenbocht liggen. Op een recht stuk blijven ze waar
+        ze bij het begin lagen (alleen dwars op de lijn mee): anders schuiven ze mee als een straal verandert, en dat
+        gaf de straal een schijnbare voorkeur (v0.26)."""
+        start, stukken, radii = pieces(x)
         corners = [i for i in [*range(1, len(model.edges)), 0] for _ in range(2 if radii.get(i, 0.0) > 0 else 1)]
-        pts, tied, cur = [], [], start
-        for st, i in zip(stukken, corners):
+        same = len(stukken) == len(stukken0)
+        pts, tied, cur, cur0 = [], [], start, start0
+        for k, (st, i) in enumerate(zip(stukken, corners)):
             if st[0] == "lijn":
                 a, b = np.array(cur), np.array(st[1])
-                pts += list(a + fracs[:, None] * (b - a))
+                a0, b0 = (np.array(cur0), np.array(stukken0[k][1])) if same else (a, b)
+                u = _unit(b - a)
+                t = np.clip((a0 + fracs[:, None] * (b0 - a0) - a) @ u, 0.0, float(np.linalg.norm(b - a)))
+                pts += list(a + t[:, None] * u)
                 tied += [False] * len(fracs)
             else:
                 pts += _arc_at(cur, st[1], st[2], fracs)
-                tied += [i in model.bends] * len(fracs)
-            cur = st[-1]
+                tied += [i in inner_of] * len(fracs)
+            cur, cur0 = st[-1], (stukken0[k][-1] if same else st[-1])
         P2 = np.array(pts, float)
         P3 = model.o + P2[:, 0, None] * model.u + P2[:, 1, None] * model.v
         P3 = (P3[None] + along[:, None, None] * model.d).reshape(-1, 3)
@@ -731,8 +761,8 @@ def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
             inside = (z > 0) & (x_ >= 0) & (y_ >= 0) & (x_ < band.shape[1]) & (y_ < band.shape[0])
             on = np.zeros(len(P0), bool)
             on[inside] = band[y_[inside], x_[inside]] > 0
-            # niet bij de mat, en niet op een buitenbocht: die volgt uit de binnenbocht, en onder hem staat een
-            # schaduwwig
+            # niet bij de mat (onder een buitenbocht staat een schaduwwig), en niet op een binnenbocht van gebogen
+            # plaat: die volgt uit de buitenbocht
             on &= (P0[:, 2] > 2.0) & (np.abs(sil.distance(j, P0)) < gate_px) & ~tied0
             if on.sum() >= 5:
                 own = signed_distance(ViewMasks(fg=sil_mask > 0, bg=sil_mask == 0, valid=m.valid, edge_bg=sil_mask == 0))
@@ -740,7 +770,7 @@ def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
         return out
 
     x = x0
-    for _ in range(2):  # welke punten op de rand liggen, hangt van het profiel af: na de eerste fit opnieuw kiezen
+    for _ in range(PROFILE_ROUNDS):  # welke punten op de rand liggen, hangt van het profiel af: opnieuw kiezen
         sets = select(x)
         if sum(int(on.sum()) for _, on, _ in sets) < 50:
             return model
@@ -752,7 +782,9 @@ def refine_profile(model: Extruded, views, K: np.ndarray, R: np.ndarray, t_pf: n
         sol = least_squares(residuals, x, loss="soft_l1", f_scale=0.5, diff_step=1e-4, max_nfev=80)
         if not sol.success or np.any(np.abs(sol.x - x0) > max_change):
             return model
-        x = sol.x
+        x, step = sol.x, float(np.max(np.abs(sol.x - x)))
+        if step < 0.002:
+            break
     lines, radii = unpack(sol.x)
     verts = np.array(profiel_uit_lijnen(lines, model.edges))
     if _area(verts) <= 0 or _fitting_radii(verts, radii).keys() != radii.keys():

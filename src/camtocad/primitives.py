@@ -57,6 +57,9 @@ MAX_ROUNDS = 150
 SAMPLE = 10000  # zoveel hoekpunten per ronde om de kandidaten te scoren
 N_CANDIDATES = 96  # zoveel kandidaten per soort per ronde
 TOP_K = 6  # zoveel van de beste kandidaten proberen per ronde
+GROW_ROUNDS = 10  # v0.26: een cilinder of bol na de 3 rondes opnieuw fitten en groeien zolang het stuk groeit (een
+# kandidaat die er net naast lag, pakte anders maar een deel van de kraag van een as, Ø 30,48 over 211°; na 3 rondes
+# meer Ø 30,10). Een vlak blijft bij 3: langer groeien liet een facet van een flauw gebogen bovenkant soms door
 CURVED_PENALTY = 1.15  # een cilinder of bol moet zoveel meer oppervlak hebben dan het beste vlak
 PARALLEL_DEG = 3.0  # zo evenwijdig moeten twee vlakken zijn voor een afstand
 MERGE_DEG = 1.5  # vlakken die zo evenwijdig zijn en in elkaars verlengde liggen, worden één vlak
@@ -358,10 +361,14 @@ class _Detector:
             sel[free[_inliers(kind, prm, V[free], N[free], self.tol, self.cos_t)]] = True
             return sel
 
-        for _ in range(3):
+        area = 0.0
+        for k in range(3 if kind == "vlak" else GROW_ROUNDS):  # een vlak langer laten groeien haalde facetten binnen
             region = _component_with(self.adj, select(prm), np.array([seed]) if not len(region) else region)
             if len(region) < 8:
                 return np.zeros(0, np.int64), prm
+            if k >= 3 and W[region].sum() < 1.01 * area:
+                break  # na 3 rondes alleen door zolang het stuk nog groeit
+            area = float(W[region].sum())
             prm = _refit(kind, prm, V[region], N[region], W[region])
         return _component_with(self.adj, select(prm), region), prm
 
@@ -393,6 +400,17 @@ class _Detector:
                 if frac > SMOOTH_FRACTION:
                     return f"loopt langs {frac:.0%} van de rand vloeiend door"
         return ""
+
+    def cylinder_instead(self, region: np.ndarray, ball: Shape) -> tuple | None:
+        """(v0.26) Een smalle band om een bol is bijna een cilinder: de voet Ø 30 x 8 van een staand draaideel kwam zo
+        als bol Ø 30,08 uit. Past een cilinder minstens zo goed op het stuk (de as waar de normalen het minst langs
+        wijzen, door het midden van de bol), dan is het die cilinder."""
+        V, N, W = self.V[region], self.N[region], self.W[region]
+        a = np.linalg.eigh((N * W[:, None]).T @ N)[1][:, 0]
+        r0 = float(np.average(_axis_dist(V, ball.p, a)[0], weights=W))
+        prm = _refit("cilinder", (ball.p, a, r0, ball.hole), V, N, W)
+        rms = float(np.sqrt(np.average(_residual("cilinder", prm, V) ** 2, weights=W)))
+        return prm if rms <= ball.rms else None
 
     def make_shape(self, kind: str, region: np.ndarray, prm: tuple) -> tuple[Shape | None, str]:
         shape, why = self._make_shape(kind, region, prm)
@@ -455,6 +473,12 @@ class _Detector:
                     (self.plane_ok if kind == "vlak" else self.curved_ok)[seed] = False
                     continue
                 shape, why = self.make_shape(kind, region, prm2)
+                if shape is not None and kind == "bol":
+                    cyl = self.cylinder_instead(region, shape)
+                    if cyl is not None:  # dan vanaf hier die cilinder (v0.26)
+                        region_c, prm_c = self.grow("cilinder", cyl, seed)
+                        shape_c = self.make_shape("cilinder", region_c, prm_c)[0] if len(region_c) >= 8 else None
+                        shape = shape_c or shape
                 if shape is None:
                     # dit stuk mesh begint geen vorm van deze soort meer (een afgewezen facet, een halve cilinder)
                     (self.plane_ok if kind == "vlak" else self.curved_ok)[region] = False

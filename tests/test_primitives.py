@@ -57,6 +57,22 @@ def test_a_ball():
     assert ball.reliable
 
 
+def test_the_foot_of_a_standing_turned_part_is_a_cylinder_whatever_the_draw():
+    """v0.26: de voet Ø30 x 8 van een staand draaideel (met een pen Ø16 erop) is een cilinder, bij elke trekking van
+    de kandidaten, ook met 0,1 mm ruis. Een smalle band om een bol Ø30 past er ook bijna op, en tot v0.25 won die soms
+    (hier bij 3 van de 8 seeds), waarna het onderdeel geen draaideel meer was."""
+    def fn(P):
+        radial = np.linalg.norm(P[..., :2], axis=-1)
+        pin = np.minimum(cylinder(P, (0, 0, 0), (0, 0, 1), 8.0, 0, 30), (36.0 - radial - P[..., 2]) / np.sqrt(2))
+        return np.maximum(cylinder(P, (0, 0, 0), (0, 0, 1), 15.0, 0, 8), pin)
+
+    mesh = sdf_mesh(fn, (-18, -18, -3), (18, 18, 33))
+    mesh = type(mesh)(mesh.V + np.random.default_rng(1).normal(0, 0.1, mesh.V.shape), mesh.F)
+    for seed in range(8):
+        shapes = primitives.detect(mesh, seed=seed)
+        assert [round(2 * s.r) for s in by_kind(shapes, "as")] == [16, 30], (seed, [primitives.describe(s) for s in shapes])
+
+
 def test_a_gently_curved_top_gives_no_facets():
     """Een blok met een flauw gebogen bovenkant (straal ~90 mm en meer): binnen 0,3 mm passen daar stukken vlak op,
     maar dat zijn facetten van een gebogen oppervlak, geen vlakken. Alleen de zijkanten en de onderkant zijn vlak."""
