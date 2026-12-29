@@ -154,6 +154,16 @@ def shaft_chamfered():
     return c1.union(c2).union(c3).translate((-37.5, 0, 15))
 
 
+def shaft_filleted():
+    """De liggende as (v0.28) met een ronde rand R2 op de kraag aan de kant van Ø14, en een holle afronding R2 in de
+    binnenhoek tussen de kraag en Ø20: het profiel (langs de as, straal) rondgedraaid."""
+    import cadquery as cq
+    h = 2.0 - 2.0 ** 0.5  # een boog van 90° met straal 2: het punt halverwege ligt 2 - 2 cos 45° van de hoek
+    return (cq.Workplane("XY").moveTo(0, 0).lineTo(0, 10).lineTo(38, 10).threePointArc((40 - h, 10 + h), (40, 12))
+            .lineTo(40, 15).lineTo(48, 15).threePointArc((50 - h, 15 - h), (50, 13)).lineTo(50, 7).lineTo(75, 7)
+            .lineTo(75, 0).close().revolve(360, (0, 0, 0), (1, 0, 0)).translate((-37.5, 0, 15)))
+
+
 def shaft_cross_hole():
     """De liggende as met een dwarsgat (v0.25): Ø 5 rechtop door de Ø 20-trap, halverwege die trap."""
     import cadquery as cq
@@ -249,6 +259,10 @@ OBJECTS = {
                                                               "afstand": [10.0, 25.0, 40.0, 75.0], "dikte": [10.0]}),
                                       draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0], "faas": [1.5]},
                                       **{"totale lengte": 75.0})),
+    "as_afronding": (shaft_filleted, dict(_free(75.0, 30.0, 30.0, {"Ø": [14.0, 20.0, 30.0],
+                                                                     "afstand": [10.0, 25.0, 40.0, 75.0], "dikte": [10.0]}),
+                                          draai={"diameter": [14.0, 20.0, 30.0], "lengte": [10.0, 25.0, 40.0],
+                                                 "afronding": [2.0], "holle afronding": [2.0]}, **{"totale lengte": 75.0})),
     "draai_staand": (upright_turned, dict(_free(30.0, 30.0, 30.0, {"Ø": [16.0, 30.0], "afstand": [8.0, 30.0]}),
                                           draai={"diameter": [16.0, 30.0], "lengte": [8.0, 22.0], "faas": [2.0]},
                                           **{"totale lengte": 30.0})),
@@ -365,6 +379,7 @@ SCENARIOS = {
     "draai_dwarsgat": dict(BASE, object="as_dwarsgat", vorm="vrij", texture=(0.35, 2.0)),  # v0.25: met een dwarsgat
     "draai_faas": dict(BASE, object="as_faas", vorm="vrij", texture=(0.35, 2.0)),  # v0.27: fazen op de kraag
     "draai_glad_faas": dict(BASE, object="as_faas", vorm="vrij"),
+    "draai_afronding": dict(BASE, object="as_afronding", vorm="vrij", texture=(0.35, 2.0)),  # v0.28: met textuur
     "draai_glad_staand": dict(BASE, object="draai_staand", vorm="vrij"),
 }
 # kleurscenario's die ook als grijsbeelden draaien (controle: wat geeft kleur extra, V8)
@@ -640,6 +655,8 @@ def truth_of(name: str, value: float, t: dict) -> float | None:
         what = "faas" if name.startswith("faas") else name.split()[0]
         if name.startswith("dwarsgat"):  # (v0.25) 'dwarsgat 1 Ø', 'dwarsgat 1 plaats'
             what = "dwarsgat " + name.split()[-1]
+        elif name.startswith(("afronding", "holle afronding")):  # (v0.28) 'holle afronding grens 2'
+            what = name.rsplit(" ", 2)[0]
         options = t["draai"].get("diameter" if what == "boring" else what) or []
         if not options:
             return None

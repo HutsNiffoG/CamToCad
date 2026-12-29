@@ -1102,7 +1102,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         if turned is not None or frac < FREE_STEREO_WARN:
             sil = turning.Silhouettes(views, cam.K, R, t_pf)
             if turned is not None:  # de diameters op de silhouetten: daar ziet elke foto de buitenkant als rand
-                candidates = [turning.refine_on_silhouettes(turned, sil, log=log)]
+                turned = turning.refine_on_silhouettes(turned, sil, log=log)
+                candidates = [turning.refine_corners(turned, sil, log=log)]  # v0.28: en de hoeken
             else:  # v0.20: weinig textuur, dus geen betrouwbare cilinders: het profiel meteen op de silhouetten
                 candidates, sil_why = turning.from_silhouettes(part_mesh, sil, log=log)
                 turned_why = turned_why if candidates else sil_why
@@ -1289,6 +1290,9 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
         text = (f"{len(model.diameters)} trap{'pen' if len(model.diameters) > 1 else ''}: {steps} mm "
                 f"(totale lengte {model.length:g} mm), {model.orientation()}"
                 + (f", {len(model.chamfers)} fa{'zen' if len(model.chamfers) > 1 else 'as'}" if model.chamfers else "")
+                + "".join(f", {'holle ' if hol else ''}afronding R {r:g}" for hol, d in ((False, model.rounds),
+                                                                                       (True, model.fillets))
+                          for _, r in sorted(d.items()))
                 + (f", boring Ø {model.bore:g}" if model.bore else "")
                 + "".join(f", dwarsgat Ø {h.diameter:g} op {float((h.p - model.p) @ model.a):g}" for h in model.cross_holes))
         how = (f"{100 * turned.explained:.0f}% van het gemeten oppervlak verklaard" if turned.source == "stereo"
@@ -1306,6 +1310,8 @@ def run_scan(images, out_dir: str | Path, opts: ScanOptions | None = None, log=p
                 "as_punt_mm": [round(float(v), 4) for v in model.p], "as_richting": [round(float(v), 6) for v in model.a],
                 "grenzen_mm": [round(v, 4) for v in model.stations], "diameters_mm": [round(v, 4) for v in model.diameters],
                 "fazen": {str(i): [round(v, 4) for v in c] for i, c in model.chamfers.items()},
+                "afrondingen": {str(i): round(r, 4) for i, r in model.rounds.items()},
+                "holle_afrondingen": {str(i): round(r, 4) for i, r in model.fillets.items()},
                 "boring_mm": round(model.bore, 4), "verklaard": round(turned.explained, 4), "silhouet_iou": round(iou, 4),
                 "bron": turned.source,
                 "dwarsgaten": [{"diameter_mm": round(h.diameter, 4), "plaats_mm": round(float((h.p - model.p) @ model.a), 4),

@@ -30,6 +30,7 @@ from datetime import date
 import numpy as np
 
 from . import __version__
+from .extrusion import _arc, profiel_met_afrondingen
 from .freeform import Mesh
 from .primitives import (
     AXES,
@@ -44,7 +45,7 @@ from .snapping import Snap, length_candidates, radius_candidates, snap
 
 # de namen van de maten van een draaideel (voor de stresstest)
 NAME_RE = re.compile(r"^(diameter \d+|lengte \d+|totale lengte|boring diameter|faas (begin|eind|grens \d+)"
-                     r"( lengte| diepte)?|dwarsgat \d+ (Ø|plaats))$")
+                     r"( lengte| diepte)?|dwarsgat \d+ (Ø|plaats)|(holle )?afronding (begin|eind|grens \d+))$")
 COAXIAL_DEG = 2.0  # zo evenwijdig moeten de cilinders van één draaideel zijn
 COAXIAL_MM = 1.0  # en zo dicht bij elkaars as liggen
 MIN_COVERAGE_DEG = 180.0  # een cilinder 'rondom' (de onderkant van een liggende as ziet geen foto)
@@ -81,13 +82,23 @@ class Turned:
     notes: list[str] = field(default_factory=list)
     source: str = "stereo"  # "stereo": uit de vormen in de mesh; "silhouetten": zonder stereo, op de silhouetten (v0.20)
     cross_holes: list = field(default_factory=list)  # dwarsgaten (v0.25): extrusion.Hole, door de as
+    rounds: dict[int, float] = field(default_factory=dict)  # (v0.28) per grens een ronde hoek op de grootste trap
+    fillets: dict[int, float] = field(default_factory=dict)  # (v0.28) per grens een holle afronding in de binnenhoek
 
     @property
     def length(self) -> float:
         return self.stations[-1]
 
-    def profile(self) -> list[tuple[float, float]]:
-        return profiel_punten(self.stations, self.diameters, self.chamfers, self.bore)
+    def profile(self, n_arc: int = 8) -> list[tuple[float, float]]:
+        """Het profiel als punten, met een afronding als n_arc stukjes boog."""
+        start, stukken = self.pieces()
+        pts = [start]
+        for st in stukken:
+            pts += [st[1]] if st[0] == "lijn" else _arc(pts[-1], st[1], st[2], n_arc)
+        return pts[:-1]  # het laatste stuk komt terug bij het begin
+
+    def pieces(self):
+        return profiel_stukken(self.stations, self.diameters, self.chamfers, self.rounds, self.fillets, self.bore)
 
     def orientation(self) -> str:
         ax = axis_label(self.a)
@@ -128,6 +139,22 @@ def profiel_punten(posities, diameters, fazen=None, boring=0.0):
     if len(schoon) > 1 and abs(schoon[0][0] - schoon[-1][0]) < 1e-9 and abs(schoon[0][1] - schoon[-1][1]) < 1e-9:
         schoon.pop()
     return schoon
+
+
+def profiel_stukken(posities, diameters, fazen=None, rondingen=None, holle=None, boring=0.0):
+    """Het profiel met afrondingen (v0.28): per grens een ronde hoek op de grootste trap (rondingen: {grens: straal})
+    en een holle afronding in de binnenhoek bij de kleinste trap (holle: {grens: straal}). Geeft het beginpunt en de
+    stukken daarna: ("lijn", eindpunt) of ("boog", een punt halverwege, eindpunt)."""
+    punten = profiel_punten(posities, diameters, fazen, boring)
+    stralen = {}
+    for i, x in enumerate(posities):
+        links = diameters[i - 1] / 2.0 if i > 0 else boring / 2.0
+        rechts = diameters[i] / 2.0 if i < len(diameters) else boring / 2.0
+        for r, straal in ((max(links, rechts), (rondingen or {}).get(i, 0.0)),
+                          (min(links, rechts), (holle or {}).get(i, 0.0))):
+            if straal > 0 and (x, r) in punten:
+                stralen[punten.index((x, r))] = straal
+    return profiel_met_afrondingen(punten, stralen)
 
 
 # ----------------------------------------------------------------------------- herkennen
@@ -179,6 +206,46 @@ def _cone(t: np.ndarray, rho: np.ndarray, w: np.ndarray, min_len: float) -> tupl
             return None
     rms = float(np.sqrt(np.average(r[keep] ** 2, weights=w[keep])))
     return float(c[0]), float(c[1]), rms
+
+
+ROUND_KAPPA = 0.95  # (v0.28) een ronde hoek: de kromming in het midden, maal de straal, minstens zoveel (een boog: 1)
+
+
+def _mid_curvature(t: np.ndarray, rho: np.ndarray, b: float, r_cyl: float, sign: int, size: float) -> float:
+    """(v0.28) De kromming (1/mm) in het midden van een buitenhoek: een parabool door de punten langs de diagonaal,
+    tussen een kwart en driekwart van de hoek. Een faas is daar recht en een afronding met straal R krom (1/R); de
+    mesh rondt de twee randen van een faas af, waardoor een boog op de hele hoek bijna even goed past, maar het midden
+    blijft vlakker (κ·R bij de fazen van de stresstest 0,42-0,77, bij een ronde hoek 1,19)."""
+    x = ((t - b) * sign + (rho - r_cyl)) / math.sqrt(2)
+    y = (-(t - b) * sign + (rho - r_cyl)) / math.sqrt(2)
+    mid = np.abs(x) < 0.25 * size * math.sqrt(2)
+    if mid.sum() < 12:
+        return 0.0
+    return float(-2.0 * np.polyfit(x[mid], y[mid], 2)[0])
+
+
+def _corner_arc(t: np.ndarray, rho: np.ndarray, w: np.ndarray, b: float, r_cyl: float, sign: int,
+                convex: bool) -> tuple[float, float] | None:
+    """(v0.28) Een afronding tussen het grensvlak t = b en de cilinder rho = r_cyl (`sign`: van het vlak naar de
+    cilinder): een kwartboog die beide raakt, met het midden in het materiaal (bol: een ronde hoek) of erbuiten (hol:
+    een binnenhoek). Kleinste kwadraten op de straal, robuust in twee rondes zoals `_cone`: (straal, rms) of None."""
+    from scipy.optimize import least_squares
+    if len(t) < 12:
+        return None
+    keep = np.ones(len(t), bool)
+    R = max(float(np.ptp(t)), 0.5)
+    for _ in range(2):
+        tk, rk, sw = t[keep], rho[keep], np.sqrt(w[keep] / w[keep].mean())
+
+        def res(x, tk=tk, rk=rk, sw=sw):
+            return (np.hypot(tk - (b + sign * x[0]), rk - (r_cyl - x[0] if convex else r_cyl + x[0])) - x[0]) * sw
+
+        R = float(least_squares(res, [R], bounds=([0.2], [100.0])).x[0])
+        r = np.hypot(t - (b + sign * R), rho - (r_cyl - R if convex else r_cyl + R)) - R
+        keep = np.abs(r) < max(3 * np.sqrt(np.average(r[keep] ** 2, weights=w[keep])), 0.1)
+        if keep.sum() < 12:
+            return None
+    return R, float(np.sqrt(np.average(r[keep] ** 2, weights=w[keep])))
 
 
 def detect(mesh: Mesh, shapes: list[Shape], stereo: np.ndarray | None = None) -> tuple[Turned | None, str]:
@@ -291,7 +358,10 @@ def detect(mesh: Mesh, shapes: list[Shape], stereo: np.ndarray | None = None) ->
         return None, "de grenzen langs de as liggen niet op volgorde"
 
     # fazen: tussen een grensvlak en het eind van de grootste trap ernaast een rechte kegel. Aan de begin- en eindkant,
-    # en (v0.27) op de buitenhoek van een schouder met een vlak, dan ondieper dan de schouder hoog is
+    # en (v0.27) op de buitenhoek van een schouder met een vlak, dan ondieper dan de schouder hoog is. (v0.28) Of een
+    # ronde hoek (een kwartboog), als die beter past; en bij een schouder een holle afronding in de binnenhoek
+    rounds: dict[int, float] = {}
+    fillets: dict[int, float] = {}
     for i in range(len(b)):
         if i in chamfers or (0 < i < len(b) - 1 and not from_plane[i]):
             continue  # een kegel tussen twee trappen, of een grens zonder vlak
@@ -301,18 +371,38 @@ def detect(mesh: Mesh, shapes: list[Shape], stereo: np.ndarray | None = None) ->
         floor = min(left, right)  # de straal van de kleine trap ernaast (aan een uiteinde 0)
         edge = st["lo"] if sign > 0 else st["hi"]
         gap = (edge - b[i]) * sign
-        if gap < min_chamfer:
-            continue
-        dt = (t_all - b[i]) * sign  # vanaf het grensvlak, naar de trap toe (niet het vlak zelf)
-        sel = measured & (dt > 0.2) & (dt < gap) & (rho_all < st["r"] + 0.3) & (rho_all > max(floor, st["r"] - gap - 1.0))
-        cone = _cone(t_all[sel], rho_all[sel], W[sel], min_chamfer)
-        if cone is None or cone[2] > CONE_RMS_MM or cone[1] * sign <= 0.2:
-            continue
-        r_face = cone[0] + cone[1] * b[i]
-        t_full = (st["r"] - cone[0]) / cone[1]
-        length, depth = abs(t_full - b[i]), st["r"] - r_face
-        if length >= min_chamfer and depth >= min_chamfer and depth < st["r"] - floor:
-            chamfers[i] = (float(length), float(depth))
+        if gap >= min_chamfer:
+            dt = (t_all - b[i]) * sign  # vanaf het grensvlak, naar de trap toe (niet het vlak zelf)
+            sel = measured & (dt > 0.2) & (dt < gap) & (rho_all < st["r"] + 0.3) & (
+                rho_all > max(floor, st["r"] - gap - 1.0))
+            best = None  # (rms, faas of straal)
+            cone = _cone(t_all[sel], rho_all[sel], W[sel], min_chamfer)
+            if cone is not None and cone[2] <= CONE_RMS_MM and cone[1] * sign > 0.2:
+                r_face = cone[0] + cone[1] * b[i]
+                t_full = (st["r"] - cone[0]) / cone[1]
+                length, depth = abs(t_full - b[i]), st["r"] - r_face
+                if length >= min_chamfer and depth >= min_chamfer and depth < st["r"] - floor:
+                    best = (cone[2], (float(length), float(depth)))
+            arc = _corner_arc(t_all[sel], rho_all[sel], W[sel], b[i], st["r"], sign, convex=True)
+            if arc is not None and arc[1] <= CONE_RMS_MM and min_chamfer <= arc[0] < st["r"] - floor and \
+                    _mid_curvature(t_all[sel], rho_all[sel], b[i], st["r"], sign, arc[0]) * arc[0] >= ROUND_KAPPA:
+                best = (arc[1], arc[0])
+            if best is not None:
+                if isinstance(best[1], tuple):
+                    chamfers[i] = best[1]
+                else:
+                    rounds[i] = best[1]
+        if 0 < i < len(b) - 1:  # de binnenhoek: tussen het vlak en het eind van de kleine trap een holle boog
+            sm, s_sign = (steps[i], 1) if right < left else (steps[i - 1], -1)
+            edge_s = sm["lo"] if s_sign > 0 else sm["hi"]
+            gap_s = (edge_s - b[i]) * s_sign
+            if gap_s >= min_chamfer:
+                dt_s = (t_all - b[i]) * s_sign
+                sel = measured & (dt_s > 0.2) & (dt_s < gap_s) & (rho_all > sm["r"] - 0.3) & (
+                    rho_all < sm["r"] + gap_s + 1.0)
+                arc = _corner_arc(t_all[sel], rho_all[sel], W[sel], b[i], sm["r"], s_sign, convex=False)
+                if arc is not None and arc[1] <= CONE_RMS_MM and min_chamfer <= arc[0] < max(left, right) - sm["r"]:
+                    fillets[i] = arc[0]
 
     # een doorgaande boring op dezelfde as
     bore = 0.0
@@ -327,7 +417,8 @@ def detect(mesh: Mesh, shapes: list[Shape], stereo: np.ndarray | None = None) ->
 
     t0 = b[0]
     model = Turned(p=p + t0 * a, a=a, stations=[x - t0 for x in b], diameters=[2 * st["r"] for st in steps],
-                   chamfers=chamfers, bore=bore, from_plane=from_plane, used=used, notes=notes)
+                   chamfers=chamfers, bore=bore, from_plane=from_plane, used=used, notes=notes, rounds=rounds,
+                   fillets=fillets)
     if bore >= min(model.diameters) - 0.5:
         return None, "de boring is groter dan een trap"
     # de toets: ligt het gemeten oppervlak op het rondgedraaide profiel?
@@ -397,6 +488,25 @@ class Silhouettes:
         uv, _ = project(P, self.poses[j], self.K)
         return _sample_image(self.sds[j], uv)
 
+    def contour(self, j: int, p: np.ndarray, a: np.ndarray, ts: np.ndarray, rs: np.ndarray, nts: np.ndarray,
+                nrs: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(v0.28) Waar de kijkstralen uit camera j een omwentelingsvlak raken: per monster (t, straal en de normaal
+        naar buiten in het profiel, langs de as n_t en van de as af n_r) de twee punten op zijn randcirkel waar de
+        normaal loodrecht op de kijkstraal staat; voor een cilinder (n_t = 0) dezelfde als `tangent`. Matassenstelsel;
+        en of ze bestaan."""
+        w = self.centers[j] - p
+        wa = float(w @ a)
+        w_perp = w - wa * a
+        D = float(np.linalg.norm(w_perp))
+        u = w_perp / D
+        v = np.cross(a, u)
+        c = (rs + nts * (ts - wa) / nrs) / D
+        ok = np.abs(c) < 0.999
+        phi = np.arccos(np.clip(c, -1.0, 1.0))
+        A = p + np.outer(ts, a)
+        pts = [A + rs[:, None] * (np.cos(phi)[:, None] * u + s_ * np.sin(phi)[:, None] * v) for s_ in (1.0, -1.0)]
+        return np.concatenate(pts), np.concatenate([ok, ok])
+
     def side_on(self, j: int, p: np.ndarray, a: np.ndarray, min_deg: float = 50.0) -> bool:
         """Kijkt camera j van opzij naar de as (de kijkrichting minstens `min_deg` van de as)?"""
         w = _unit(self.centers[j] - p)
@@ -462,6 +572,7 @@ def refine_on_silhouettes(model: Turned, sil: Silhouettes, free_direction: bool 
             f"{do:.3f} → {dn:.3f}" for do, dn in zip(model.diameters, diameters))
             + f" ({n} raakpunten, as {np.linalg.norm(p_part - model.p):.3f} mm verschoven)")
     return Turned(p=p_part, a=a_part, stations=model.stations, diameters=diameters, chamfers=model.chamfers,
+                  rounds=model.rounds, fillets=model.fillets,
                   bore=model.bore, from_plane=model.from_plane, explained=model.explained, used=model.used,
                   unexplained=model.unexplained, notes=model.notes, source=model.source)
 
@@ -509,6 +620,105 @@ def _step_rings(stations, radii, chamfers, k: int) -> list[tuple[float, float]]:
     c1 = chamfers.get(k + 1, (0.0, 0.0)) if k + 1 == len(radii) or r > radii[k + 1] else (0.0, 0.0)
     rings = [(t0, r - c0[1]), (t0 + c0[0], r)] if c0[0] > 0 else [(t0, r)]
     return rings + ([(t1 - c1[0], r), (t1, r - c1[1])] if c1[0] > 0 else [(t1, r)])
+
+
+def _corner_profile(kind: str, b: float, r_cyl: float, sign: int, size: float, n: int = 8):
+    """(v0.28) Punten (t, straal) met de normaal naar buiten (n_t, n_r) op een faas onder 45°, een ronde hoek of een
+    holle afronding bij de grens t = b, naast de cilinder met straal r_cyl (`sign`: van het vlak naar die cilinder).
+    Zonder de uiteinden: daar raakt de vorm het vlak, en daar raakt geen kijkstraal."""
+    f = np.linspace(0.15, 0.85, n)
+    if kind == "faas":
+        return b + sign * size * f, r_cyl - size * (1 - f), np.full(n, -sign / math.sqrt(2)), np.full(n, 1 / math.sqrt(2))
+    al = f * math.pi / 2
+    dt, dr = -sign * np.cos(al), (np.sin(al) if kind == "rond" else -np.sin(al))
+    tc, rc = b + sign * size, (r_cyl - size if kind == "rond" else r_cyl + size)
+    return tc + size * dt, rc + size * dr, (dt if kind == "rond" else -dt), (dr if kind == "rond" else -dr)
+
+
+FILLET_ROUNDS = 6  # (v0.28) punten kiezen op de rand van het eigen silhouet en fitten, tot de straal stilstaat
+
+
+def refine_corners(model: Turned, sil: Silhouettes, gate_px: float = 3.0, log=None) -> Turned:
+    """(v0.28) De grootte van de fazen, ronde hoeken en holle afrondingen op de silhouetten. De mesh rondt elke hoek
+    wat af, en dan komt een faas of afronding te groot uit. In de foto's ligt een hoek van een draaideel van opzij
+    op de rand: per vorm de punten waar de kijkstralen hem raken (`Silhouettes.contour`) op de gemeten rand, kleinste
+    kwadraten (robuust) op zijn grootte. Welke vorm (faas of ronde hoek) zegt de mesh (`_mid_curvature`): op de
+    silhouetten verschillen ze maar een paar tiende pixel, minder dan de ruis bij een hoek."""
+    from scipy.optimize import least_squares
+    p, a = sil.to_mat(model.p, model.a)
+    radii = [d / 2 for d in model.diameters]
+    chamfers, rounds, fillets = dict(model.chamfers), dict(model.rounds), dict(model.fillets)
+
+    def fit(kind, b, r_cyl, sign, size0, hi, own=None):
+        """De grootte op de silhouetten, of None. `own`: per foto de afstand tot de rand van het eigen silhouet van
+        het model; dan alleen punten op die rand (een holle hoek ligt in de meeste foto's achter de trap ernaast)"""
+        from .calib import project
+        from .freeform import _sample_image
+
+        def contours(size):
+            t, rho, nt, nr = _corner_profile(kind, b, r_cyl, sign, size)
+            return [sil.contour(j, p, a, t, rho, nt, nr) for j in range(len(sil.poses))]
+
+        sets = []
+        for j, (P, ok) in enumerate(contours(size0)):
+            near = (np.abs(_sample_image(own[j], project(P, sil.poses[j], sil.K)[0])) < 0.5 if own is not None
+                    else np.abs(sil.distance(j, P)) < gate_px)
+            sets.append(ok & (P[:, 2] > 2.0) & near)
+        if sum(int(m.sum()) for m in sets) < 20:
+            return None
+
+        def res(x):
+            return np.concatenate([np.where(sets[j] & ok, sil.distance(j, P), 0.0)
+                                   for j, (P, ok) in enumerate(contours(float(x[0])))])
+
+        sol = least_squares(res, [min(max(size0, 0.3), hi - 0.01)], bounds=([0.2], [hi]), loss="soft_l1", f_scale=0.5)
+        return float(sol.x[0])
+
+    def own_edges(m):
+        """Per foto de afstand (px) tot de rand van het silhouet van model m."""
+        from .freeform import Mesh, signed_distance, silhouette
+        from .masks import ViewMasks
+        mesh = surface_mesh(m)
+        mesh = Mesh((mesh.V - sil.t_pf) @ sil.R, mesh.F)
+        out = []
+        for j, pose in enumerate(sil.poses):
+            mask = silhouette(mesh, pose, sil.K, (sil.sds[j].shape[1], sil.sds[j].shape[0]))
+            out.append(signed_distance(ViewMasks(fg=mask, bg=~mask, valid=np.ones_like(mask), edge_bg=~mask)))
+        return out
+
+    changes = []
+    for i in sorted(set(chamfers) | set(rounds) | set(fillets)):
+        left = radii[i - 1] if i > 0 else 0.0
+        right = radii[i] if i < len(radii) else 0.0
+        big, sign = (right, 1) if right > left else (left, -1)
+        b, floor = model.stations[i], min(left, right)
+        where = "begin" if i == 0 else "eind" if i == len(model.stations) - 1 else f"grens {i}"
+        c0 = chamfers.get(i)
+        if c0 is not None and abs(math.degrees(math.atan2(c0[1], c0[0])) - 45.0) < 10.0:  # onder 45°, zoals bij de maten
+            size = fit("faas", b, big, sign, 0.5 * (c0[0] + c0[1]), big - floor - 0.05)
+            if size is not None:
+                chamfers[i] = (size, size)
+                changes.append(f"{where} faas {c0[0]:.3f} → {size:.3f}")
+        if i in rounds:
+            size = fit("rond", b, big, sign, rounds[i], big - floor - 0.05)
+            if size is not None:
+                changes.append(f"{where} R {rounds[i]:.3f} → {size:.3f}")
+                rounds[i] = size
+        if i in fillets:  # de binnenhoek, aan de kant van de kleine trap: tot de straal stilstaat, want welke punten
+            r0 = fillets[i]  # op de rand van het eigen silhouet liggen, hangt van de straal af
+            for _ in range(FILLET_ROUNDS):
+                size = fit("hol", b, floor, -sign, fillets[i], big - floor - 0.05,
+                           own=own_edges(replace(model, chamfers=chamfers, rounds=rounds, fillets=fillets)))
+                if size is None:
+                    break
+                step, fillets[i] = abs(size - fillets[i]), size
+                if step < 0.005:
+                    break
+            if fillets[i] != r0:
+                changes.append(f"{where} hol R {r0:.3f} → {fillets[i]:.3f}")
+    if log is not None and changes:
+        log("draaideel: hoeken op de silhouetten: " + ", ".join(changes))
+    return replace(model, chamfers=chamfers, rounds=rounds, fillets=fillets)
 
 
 def outline_fit(model: Turned, sil: Silhouettes, clip: float = 4.5) -> tuple[float, float]:
@@ -688,7 +898,7 @@ def refine_stations(model: Turned, sil: Silhouettes, window: float = 2.5, fixed_
             + "".join(f"; faas {c[0]:g} mm aan {'het begin' if i == 0 else 'het eind' if i == len(st) - 1 else f'grens {i}'}"
                       for i, c in sorted(chamfers.items())))
     return Turned(p=p_new, a=model.a, stations=[x - t0 for x in st], diameters=model.diameters,
-                  chamfers=chamfers, bore=model.bore, from_plane=precise, explained=model.explained,
+                  chamfers=chamfers, rounds=model.rounds, fillets=model.fillets, bore=model.bore, from_plane=precise, explained=model.explained,
                   used=model.used, unexplained=model.unexplained, notes=model.notes, source=model.source)
 
 
@@ -997,6 +1207,8 @@ def u95_turned(kind: str, value: float, h: float, precise: bool = True) -> float
         return 0.1 + 0.2 * h + 0.003 * value
     if kind == "faas":
         return 0.2 + 0.2 * h + 0.03 * value
+    if kind == "afronding":  # (v0.28) de straal van een boog in het profiel, uit de mesh
+        return 0.2 + 0.2 * h + 0.04 * value
     return 0.1 + 0.2 * h + 0.002 * value + (0.0 if precise else 0.5)
 
 
@@ -1039,6 +1251,11 @@ def measure(model: Turned, h: float, threshold: float = 0.8, imperial: bool = Fa
             lg = do(f"faas {where} lengte", length, u95_turned("faas", length, h) + extra, "faas").value
             dp = do(f"faas {where} diepte", depth, u95_turned("faas", depth, h) + extra, "faas").value
             chamfers[i] = (lg, dp)
+    rounds, fillets = {}, {}
+    for out_, src, kind in ((rounds, model.rounds, "afronding"), (fillets, model.fillets, "holle afronding")):
+        for i, r in src.items():  # (v0.28)
+            where = "begin" if i == 0 else "eind" if i == len(model.stations) - 1 else f"grens {i}"
+            out_[i] = do(f"{kind} {where}", r, u95_turned("afronding", r, h), "faas").value
     bore = model.bore
     if bore > 0:
         bore = do("boring diameter", bore, u95_turned("diameter", bore, h) + 0.2, "diameter").value
@@ -1054,7 +1271,8 @@ def measure(model: Turned, h: float, threshold: float = 0.8, imperial: bool = Fa
         cross.append(_replace(hole, p=model.p + t_s * model.a, diameter=dia))
     out = Turned(p=model.p, a=model.a, stations=stations, diameters=diam, chamfers=chamfers, bore=bore,
                  from_plane=model.from_plane, explained=model.explained, used=model.used,
-                 unexplained=model.unexplained, notes=model.notes, source=model.source, cross_holes=cross)
+                 unexplained=model.unexplained, notes=model.notes, source=model.source, cross_holes=cross,
+                 rounds=rounds, fillets=fillets)
     if any(out.stations[i + 1] <= out.stations[i] for i in range(len(out.stations) - 1)):
         return model, snaps  # snappen zou grenzen laten samenvallen: het ongesnapte model
     return out, snaps
@@ -1084,7 +1302,7 @@ def dimensions(model: Turned, snaps: list[Snap]) -> list[dict]:
     s = by["totale lengte"]
     out.append(row(s.name, s.measured, s.value, s.u95, s.snapped, s.reason))
     for s in snaps:
-        if s.name.startswith(("faas", "boring")):
+        if s.name.startswith(("faas", "boring", "afronding", "holle afronding")):
             out.append(row(s.name, s.measured, s.value, s.u95, s.snapped, s.reason))
     for s in snaps:
         if s.name.startswith("dwarsgat"):
@@ -1102,7 +1320,11 @@ def build(model: Turned):
     import cadquery as cq
     n = _basis(model.a)[0]
     plane = cq.Plane(origin=tuple(map(float, model.p)), xDir=tuple(map(float, model.a)), normal=tuple(map(float, n)))
-    solid = cq.Workplane(plane).polyline(model.profile()).close().revolve(360, (0, 0, 0), (1, 0, 0))
+    start, stukken = model.pieces()
+    wp = cq.Workplane(plane).moveTo(*start)
+    for st in stukken:
+        wp = wp.lineTo(*st[1]) if st[0] == "lijn" else wp.threePointArc(st[1], st[2])
+    solid = wp.close().revolve(360, (0, 0, 0), (1, 0, 0))
     for h in model.cross_holes:  # door de hele trap, en een halve mm verder
         start = h.p + (h.t0 - 0.5) * h.a
         cyl = cq.Solid.makeCylinder(h.diameter / 2, h.t1 - h.t0 + 1.0, cq.Vector(*map(float, start)),
@@ -1156,6 +1378,13 @@ def script(model: Turned, snaps: list[Snap], meta: dict | None = None) -> str:
             lines.append(f"{var} = ({_fmt(length)}, {_fmt(depth)})  # lengte langs de as, diepte"
                          f"{note(f'faas {where} lengte').replace('  #', ';', 1)}")
             fz.append(f"{i}: {var}")
+    rd, fl = [], []  # (v0.28) afrondingen: op de hoek van de grootste trap, en hol in de binnenhoek
+    for target, src, kind in ((rd, model.rounds, "afronding"), (fl, model.fillets, "holle afronding")):
+        for i, r in sorted(src.items()):
+            where = "begin" if i == 0 else "eind" if i == len(model.stations) - 1 else f"grens {i}"
+            var = kind.replace(" ", "_") + "_" + where.replace(" ", "")
+            lines.append(f"{var} = {_fmt(r)}{note(f'{kind} {where}')}  # straal")
+            target.append(f"{i}: {var}")
     lines.append(f"boring = {_fmt(model.bore)}{note('boring diameter') or '  # doorgaande boring (0: geen)'}")
     cuts = []
     for k, hole in enumerate(model.cross_holes):  # dwarsgaten (v0.25): door de as, loodrecht erop
@@ -1173,6 +1402,20 @@ def script(model: Turned, snaps: list[Snap], meta: dict | None = None) -> str:
     diameters = "[" + ", ".join(f"d{k + 1}" for k in range(m)) + "]"
     n = _basis(model.a)[0]
     helper = inspect.getsource(profiel_punten)
+    if rd or fl:
+        helper += "\n\n" + inspect.getsource(profiel_met_afrondingen) + "\n\n" + inspect.getsource(profiel_stukken)
+        lines.insert(lines.index("import cadquery as cq"), "import math")
+        body = [(f"begin, stukken = profiel_stukken({posities}, {diameters}, {{{', '.join(fz)}}}, {{{', '.join(rd)}}}, "
+                 f"{{{', '.join(fl)}}}, boring)"),
+                "vlak = cq.Plane(origin=as_punt, xDir=as_richting, normal=loodrecht)",
+                "rand = cq.Workplane(vlak).moveTo(*begin)",
+                "for stuk in stukken:",
+                "    rand = rand.lineTo(*stuk[1]) if stuk[0] == \"lijn\" else rand.threePointArc(stuk[1], stuk[2])",
+                "model = rand.close().revolve(360, (0, 0, 0), (1, 0, 0))"]
+    else:
+        body = [f"profiel = profiel_punten({posities}, {diameters}, {{{', '.join(fz)}}}, boring)",
+                "vlak = cq.Plane(origin=as_punt, xDir=as_richting, normal=loodrecht)",
+                "model = cq.Workplane(vlak).polyline(profiel).close().revolve(360, (0, 0, 0), (1, 0, 0))"]
     lines += [
         "",
         "# De as, in het assenstelsel van het onderdeel (de mat op z = 0): door de begin-kant in 'as_punt'",
@@ -1186,9 +1429,7 @@ def script(model: Turned, snaps: list[Snap], meta: dict | None = None) -> str:
         "",
         "",
         "# --- Model ---",
-        f"profiel = profiel_punten({posities}, {diameters}, {{{', '.join(fz)}}}, boring)",
-        "vlak = cq.Plane(origin=as_punt, xDir=as_richting, normal=loodrecht)",
-        "model = cq.Workplane(vlak).polyline(profiel).close().revolve(360, (0, 0, 0), (1, 0, 0))",
+        *body,
         *cuts,
         "",
         "",
